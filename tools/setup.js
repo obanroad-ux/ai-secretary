@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
 const { google } = require('googleapis');
 
 const SCOPES = [
@@ -57,6 +58,11 @@ function findClient() {
   return found[0] || null;
 }
 
+// いつもの Chrome で開く（開けないときは、画面に出した住所を自分で開けばよい）
+function openChrome(url) {
+  if (process.platform === 'win32') spawn('cmd.exe', ['/c', 'start', 'chrome', url], { stdio: 'ignore' }).on('error', () => {});
+}
+
 async function main() {
   const client = findClient();
   if (!client) {
@@ -73,7 +79,7 @@ async function main() {
 
   // この回だけの合言葉。戻ってきたときに同じか確かめる（別の人の許可を混ぜ込まれないため）
   const state = crypto.randomBytes(16).toString('hex');
-  const authUrl = oauth2.generateAuthUrl({ access_type: 'offline', scope: SCOPES, prompt: 'consent', state });
+  const authUrl = oauth2.generateAuthUrl({ access_type: 'offline', scope: SCOPES, prompt: 'select_account consent', state });
 
   const { hostname, port, pathname } = new URL(REDIRECT_URI);
 
@@ -134,8 +140,11 @@ async function main() {
     : err.message));
 
   server.listen(port || 80, hostname, () => { // このパソコンの中からだけ受け取る
-    console.log(`\nいつもの Chrome で、次の住所を開いてください: ${START_URL}`);
+    console.log('\nいつもの Chrome に、Google の許可の画面を出します。');
+    console.log('アカウントを選び、予定（カレンダー）と ToDo の両方にチェックを入れて「続行」を押してください。');
+    console.log(`（画面が出ないときは、この住所を Chrome で開いてください: ${START_URL}）`);
     console.log('（許可が終わると、ここに「Google認証が完了しました」と出ます）');
+    openChrome(START_URL);
   });
 
   setTimeout(() => stop('20分たったので止めました。もう一度動かしてください。'), 20 * 60 * 1000).unref();
