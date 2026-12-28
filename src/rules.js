@@ -8,7 +8,7 @@ const WD = '日月火水木金土';
 
 const ADD  = /入れて|いれて|入れとい|いれとい|追加|ついか|登録|足して|たして|加えて|作って|作成/;
 const DEL  = /消して|けして|削除|消去|キャンセル|取り消|取消/;
-const MOVE = /変更|ずらし|早めて|遅らせ|移動して|移動させ|リスケ/;
+const MOVE = /変更|変えて|かえて|ずらし|早めて|遅らせ|移動して|移動させ|移して|動かして|リスケ|延期/;
 const DONE = /完了|終わった|おわった|終わりました|済んだ|済みました|できた|done/i;
 const TODO = /TODO|タスク|やること/i;
 const CAL  = /予定|スケジュール|カレンダー/;
@@ -16,6 +16,8 @@ const CAL  = /予定|スケジュール|カレンダー/;
 const EXAMPLES =
   '📅 見る：明日の予定／来週の予定\n' +
   '📅 足す：明日10時に歯医者を入れて\n' +
+  '📅 変える：明日の歯医者を11時に変更して\n' +
+  '📅 消す：明日の歯医者を消して\n' +
   '📋 見る：TODO見せて\n' +
   '📋 足す：TODOに牛乳を追加\n' +
   '📋 終えた：牛乳を完了';
@@ -97,7 +99,7 @@ function readDate(s, now) {
   const tail = s.slice(hit.m.index + hit.m[0].length)
     .replace(/^ ?の?[日月火水木金土]曜日?(?=[ のには、,\d午朝昼夕夜晩]|$)/, '');   // 「1月14日 木曜」の木曜
   return {
-    date: t === null ? null : ymdOf(t), days, until: /^ ?まで/.test(tail),
+    date: t === null ? null : ymdOf(t), days, until: /^ ?まで/.test(tail), word: hit.m[0],
     rest: s.slice(0, hit.m.index) + tail.replace(/^ ?(?:までに|まで|中に|中|の|に|は|で|、|,)? ?/, ' '),
   };
 }
@@ -134,7 +136,11 @@ function readTime(s) {
     after = after.slice(len[0].length);
   }
   after = after.replace(/^ ?(?:からの|から|に|で|は|の|、|,|~|〜|-)? ?/, ' ');
-  return { ok: start !== null && end !== null && end > start, start, end, rest: s.slice(0, m.index) + after };
+  return {
+    ok: start !== null && end !== null && end > start, start, end, rest: s.slice(0, m.index) + after,
+    // 予定を変えるときの手がかり：終わりも言われたか・「10時から11時」に「まで」が無いか・「8時」が夜の8時かもしれないか
+    fixedEnd: !!(range || len), fromTo: !!range && !/まで/.test(range[0]), loose: !m[1] && !m[3] && /^(?:[7-9]|1[01])$/.test(m[2]),
+  };
 }
 
 // ── 名前だけを残す ───────────────────────────────────────
@@ -194,6 +200,68 @@ function readDone(s) {
   return act('todo_done_by_keyword', { keyword });
 }
 
+// ── 予定を消す・変える ───────────────────────────────────
+// ここは読むだけ。どの予定かを決めて、「はい」をもらってから動かすのは dispatcher.js の changeEvent
+const DEL_END = new RegExp('(?:を|は|も|、)? ?(?:消して|けして|消しといて|けしといて|消したい|消す|(?:削除|消去|キャンセル)(?:して|したい|する)?|中止(?:して|になった|になりました)?|取り消して|取消して|取り消し|取消)(?:です)?' + TAIL);
+const MOVE_END = new RegExp('(?:に|へ|で)? ?(?:(?:変更|移動|延期|リスケ)(?:して|したい|する|させて|になった|になりました|となりました)?|移して|動かして|変えて|かえて|変えたい|変える|(?:ずらし|早め|遅らせ)(?:て|たい))(?:です)?' + TAIL);
+const SET_END = new RegExp('(?:に|へ) ?(?:して|したい|する|なった|なりました)(?:です)?' + TAIL);   // 「11時にして」。日にちか時刻が読めたときだけ使う
+const ALL_WORD = '(?:全部|ぜんぶ|すべて|全て|まとめて)';
+const ALL = new RegExp('^' + ALL_WORD + '(?:の(?:予定|スケジュール))?$|' + ALL_WORD + '$');
+const WHAT_DEL = '何を消すかも書いてください。\n📅 予定：明日の歯医者を消して\n📋 TODO：TODOの牛乳を消して';
+const WHAT_MOVE = 'どの予定をいつに変えるかを書いてください。\n例：明日の歯医者を11時に変更して';
+
+// 予定の名前だけを残す（「カレンダーから歯医者の予定」→「歯医者」、「予定」だけなら空）
+const nameOf = (t) => trim(trim(trim(t).replace(/^(?:カレンダー|スケジュール|予定)(?:の|から|にある|に入っている|に入れた) ?/, ''))
+  .replace(/(?:を|は|が|も)$/, '').replace(/の(?:時間|時刻|日時|日にち|日程)$/, '')
+  .replace(/の(?:予定|スケジュール|件|やつ)$|^(?:予定|スケジュール|カレンダー|やつ|それ|これ|あれ|さっき|さっきの|今の|いまの)$/, ''));
+
+// 「11時」「1/14の15時から16時」のように、日にちと時刻だけの言葉を読む。ほかの言葉が混ざっていたら null
+function readMoment(s, now) {
+  const d = readDate(s, now), t = readTime(d ? d.rest : s);
+  if ((!d && !t) || !/^[\sをはがもにへでの、,。]*$/.test((t || d).rest)) return null;
+  if (d && d.date === null) return { ask: 'その日にちはカレンダーにありません。もう一度お願いします。' };
+  if (d && d.days > 1) return { ask: '何日にするかを書いてください。\n例：明日の歯医者を1/14の15時に変更して' };
+  if (t && !t.ok) return { ask: '時刻を読み取れませんでした。\n例：明日の歯医者を15時に変更して' };
+  const [, wd, dom] = (d && d.word.match(/^(?:([日月火水木金土])曜日?|(\d{1,2})日)$/)) || [];   // 「火曜」「20日」だけなら、変える予定の週・月で数える
+  return {
+    date: d ? d.date : null, wd: wd ? WD.indexOf(wd) : null, dom: dom ? Number(dom) : null,
+    start: t ? t.start : null, end: t && t.fixedEnd ? t.end : null, fromTo: !!t && t.fromTo, loose: !!t && t.loose,
+  };
+}
+
+// 消す・変えるの頼みなら { op, date, days, time, name, full, onlyEvent, to }、足りなければ { ask }、ちがう話なら null
+function readChange(message) {
+  const s = clean(message).replace(/\n/g, ' '), now = Date.now() + 9 * 3600000;
+  if (s.length > 100 || TODO.test(s) || /[①-⑩]|🔴|🟡|🟢/u.test(s)) return null;   // TODO の話は、いままでの読み方へ
+  const end = [DEL_END, MOVE_END, SET_END].find((re) => re.test(s));
+  if (!end) return null;
+  const op = end === DEL_END ? 'delete' : 'update';
+  let body = s.replace(end, ''), to = null;
+  if (op === 'delete' && ALL.test(trim(body))) return { ask: 'まとめて消すことはできません。1件ずつお願いします。\n例：明日の歯医者を消して' };
+  if (op === 'update') {
+    // 「どの予定を」と「いつに」に分ける。右側が日にちと時刻だけになる、いちばん左の切れ目
+    for (let i = 0; i < body.length && !to; i++) {
+      to = readMoment(body.slice(i), now);
+      if (to) body = body.slice(0, i);
+    }
+    if (end === SET_END && (!to || !trim(body))) return null;                     // 「完了にして」など
+    if (to && to.ask) return to;
+  }
+  const d = readDate(body, now), t = readTime(d ? d.rest : body);
+  if (d && d.date === null) return { ask: 'その日にちはカレンダーにありません。もう一度お願いします。' };
+  if (/メール/.test(body) && !d && !t && !CAL.test(body)) return null;            // 「メールを消して」は案内だけ
+  const name = nameOf((t || d || { rest: body }).rest), time = t && t.ok ? t.start : null;
+  if (!name && !d && time === null) return { ask: op === 'delete' ? WHAT_DEL : WHAT_MOVE };
+  return {
+    op, date: d ? d.date : null, days: d ? d.days : 0, time, name, full: nameOf(body), to,
+    onlyEvent: /カレンダー|(?:予定|スケジュール)[をはがも]?$|^(?:予定|スケジュール)(?:の|から|に)/.test(trim(body)),
+  };
+}
+
+// 「いつに変えますか？」への返事（「11時」「1/14の15時にして」）
+const readWhen = (message) => readMoment(
+  clean(message).replace(MOVE_END, '').replace(new RegExp('(?:に|で|から)? ?(?:して|です)?' + TAIL), ''), Date.now() + 9 * 3600000);
+
 async function parseIntent(message, context = {}) {
   const s = clean(message);
   const now = Date.now() + 9 * 3600000;
@@ -216,7 +284,8 @@ async function parseIntent(message, context = {}) {
   if (ADD.test(s) && (d || t)) return readEvent(s, now);
   if (ADD.test(s)) return say('いつの予定ですか？\n・予定なら：「明日10時」のように送ってください\n・TODOなら：TODOに牛乳を追加');
   if (DEL.test(s) || MOVE.test(s)) {
-    return say('予定を消す・変える機能は止めています。カレンダーのアプリでお願いします。\n\nTODOを消すとき：牛乳を消して');
+    if (/メール/.test(s)) return act('gmail_list');
+    return say('この形で送ってください。\n📅 変える：明日の歯医者を11時に変更して\n📅 消す：明日の歯医者を消して\n📋 TODOを消す：TODOの牛乳を消して');
   }
   if (DONE.test(s)) return readDone(s);
 
@@ -242,4 +311,4 @@ async function parseIntent(message, context = {}) {
 
 async function generateReply() { throw new Error('この機能は止めています'); }
 
-module.exports = { parseIntent, generateReply, noAi: true };
+module.exports = { parseIntent, generateReply, readChange, readWhen, noAi: true };

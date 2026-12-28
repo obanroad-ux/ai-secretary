@@ -13,25 +13,27 @@ const lineClient = new LineClient();
 const calendarClient = new GoogleCalendarClient();
 const gmailClient = new GmailClient();
 
-// 止めている機能：メールは使わない（LINE にメールの中身を出さないため）・予定の削除と変更はしない（calendar.events の許可には消す・変える力も含まれるため、ここで止める）
+// 止めている機能：メールは使わない（LINE にメールの中身を出さないため）
+// 予定を消す・変えるのは、下の changeEvent だけ（searchEvents を止めてあるので、AI 版の消す・変えるの道は動かない）
 const STOPPED = async () => { throw new Error('この機能は止めています'); };
-calendarClient.searchEvents = STOPPED; calendarClient.deleteEvent = STOPPED; calendarClient.updateEvent = STOPPED;
+calendarClient.searchEvents = STOPPED;
 gmailClient.listUnread = STOPPED; gmailClient.readMessage = STOPPED;
 gmailClient.createDraft = STOPPED; gmailClient.sendDraft = STOPPED; gmailClient.archiveMessage = STOPPED;
-const MAIL_STOPPED = 'メールの機能は止めています。\nメールは Gmail のアプリで見てください。\n\nできること:\n📅 予定の確認・追加\n📋 TODOの管理';
+const MAIL_STOPPED = 'メールの機能は止めています。\nメールは Gmail のアプリで見てください。\n\nできること:\n📅 予定の確認・追加・変更・削除\n📋 TODOの管理';
 
 // Unknown reply variants
 const UNKNOWN_REPLIES = [
   'すみません、もう少し詳しく教えていただけますか？\n\n例:\n・「明日の予定教えて」\n・「明日10時に歯医者を入れて」\n・「TODOに○○を追加して」',
   '申し訳ございません、うまく理解できませんでした。別の言い方でお試しください。\n\n例:\n・「今週の予定は？」\n・「TODOを見せて」',
-  'もう一度教えていただけますか？\n\nできること:\n📅 予定の確認・追加\n📋 TODOの管理',
+  'もう一度教えていただけますか？\n\nできること:\n📅 予定の確認・追加・変更・削除\n📋 TODOの管理',
 ];
 
 // 「はい」は、文の最後まで見てはっきり読めたときだけ（「追加で…」「そういえば…」を「はい」と読まないため）
 const YES_WORD = 'はい|はーい|yes|ok|ＯＫ|おけ|おk|オッケー|オーケー|イエス|よい|よし|いい|する|お願い|おねがい|大丈夫|よろしく|確定|登録|追加|合ってる|正しい|それで|問題ない|やって|頼む|了解|どうぞ|ええ|そう|うん|ん|👍|🙆';
 const AFFIRMATIVE = new RegExp(`^(?:${YES_WORD})(?:${YES_WORD}|して|します|です|ます|よ|ね|ください|[!！。、\\s])*$`, 'i');
 const NEGATIVE = /^(いいえ|いや|no|だめ|ダメ|違う|ちがう|キャンセル|やっぱ|やめ|中止|取り消し|取消|いらない|不要|待って|まって)/i;
-const DELETE_WORD = /^(けして|消して|消去|削除)/; // 消す確認なら「はい」、足す確認なら「いいえ」
+const DELETE_WORD = /^(けして|消して|消去|削除)(?!.*(?:ない|なく|だめ|ダメ|駄目|やめ|待って|まって|違|ちが|[?？]))/; // 消す確認なら「はい」、足す確認なら「いいえ」（「削除しないで」は「はい」と読まない）
+const UNSURE = /大丈夫|いいです|登録|追加/; // 消す確認への返事としては、どちらとも取れる言葉
 
 // 不動産物件紹介メール除外フィルター（1箇所で管理）
 const EXCLUDE_REAL_ESTATE =
@@ -208,7 +210,7 @@ function dateLabel(dateStr) {
   // 正午JST(03:00 UTC)で曜日計算 → UTC環境でも日付ずれが起きない
   const d = new Date(dateStr + 'T12:00:00+09:00');
   const [, mm, dd] = dateStr.split('-').map(Number);
-  const wd = WEEKDAY_JA[d.getDay()];
+  const wd = WEEKDAY_JA[d.getUTCDay()];
   return `${mm}月${dd}日（${wd}）`;
 }
 
@@ -218,6 +220,146 @@ function formatEventLabel(params) {
   const e = new Date(params.end).toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit', hour12: false });
   const dateStr = params.start.slice(0, 10);
   return `${dateLabel(dateStr)} ${s}〜${e}`;
+}
+
+// ── 予定を消す・変える（AI なし版）────────────────────────────
+// 言葉は rules.js の readChange が読む。ここでは予定を1件に決め、名前と日時を見せて、「はい」をもらってから動かす（動かすのは executePending）
+const JST = 9 * 3600000, DAY = 86400000;
+const jst = (ms) => new Date(ms + JST).toISOString();                    // 日本時間の針で「2026-12-29T10:00…」
+const norm = (s) => String(s).normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+const isAllDay = (ev) => ev.start.length === 10;                          // 終日の予定は、日付だけが入っている
+const startMin = (ev) => (Date.parse(ev.start) + JST) % DAY / 60000;
+
+function eventLabel({ start, end }) {
+  if (start.length === 10) {
+    const last = new Date(Date.parse(end) - DAY).toISOString().slice(0, 10);   // 終わりは「次の日」で入っている
+    return `${dateLabel(start)}${last > start ? `〜${dateLabel(last)}` : ''} 終日`;
+  }
+  const s = jst(Date.parse(start)), e = jst(Date.parse(end));
+  const endDay = e.slice(0, 10) === s.slice(0, 10) ? '' : `${dateLabel(e.slice(0, 10))} `;
+  return `${dateLabel(s.slice(0, 10))} ${s.slice(11, 16)}〜${endDay}${e.slice(11, 16)}`;
+}
+
+// 日にちが無ければ、今日から3か月の中を探す
+async function findTargets({ date, days, time, name, full }) {
+  const today = jst(Date.now()).slice(0, 10), key = norm(name);
+  const near = await calendarClient.findEvents(date || today, date ? days : 90);
+  let named = near.filter(e => norm(e.title).includes(key));
+  if (!named.length) named = near.filter(e => norm(e.title).length > 1 && key.includes(norm(e.title)));   // 「歯医者さん」で「歯医者」を見つける
+  if (time !== null) {
+    const at = (cycle) => named.filter(e => !isAllDay(e) && startMin(e) % cycle === time % cycle);
+    const same = at(1440).length ? at(1440) : at(720);                    // 「7時の会食」で19時の予定も見つける
+    if (same.length || !name) return same;
+  }
+  if (named.length || (!date && time === null)) return named;
+  // 「明日の準備」のように、日にちの言葉まで名前に入っている予定
+  return (await calendarClient.findEvents(today, 90)).filter(e => norm(e.title).includes(norm(full)));
+}
+
+// loose＝言葉の一部だけ合う TODO も拾う
+function findTodos(list, phrase, loose) {
+  const key = norm(phrase), parts = phrase.split(/\s+/).filter(w => w.length > 1).map(norm);
+  return list.filter(t => {
+    const n = norm(t.title);
+    return n.includes(key) || (loose && (key.includes(n) || parts.some(p => n.includes(p))));
+  });
+}
+
+// 変えたあとの日時。言われなかったほう（日にち・時刻・長さ）は、いまのまま
+function newTime(ev, to) {
+  const now = Date.now() + JST, cur = Date.parse(ev.start) + JST, len = Date.parse(ev.end) - Date.parse(ev.start);
+  const curDay = Math.floor(cur / DAY) * DAY, H12 = 12 * 3600000;
+  let time = to.start === null ? cur - curDay : to.start * 60000, end = to.end === null ? null : to.end * 60000;
+  // 19時の予定に「8時に変更」＝20時（同じ日で、いまの時刻から2時間以内のときだけ。確認には24時間の時刻で出る）
+  if (to.loose && !to.date && cur - curDay >= H12 && Math.abs(time + H12 - (cur - curDay)) <= 2 * 3600000) {
+    time += H12;
+    if (end !== null && end < H12) end += H12;
+  }
+  let day = to.date ? Date.parse(`${to.date}T00:00:00Z`) : curDay;
+  if (to.wd !== null) {                                                    // 「火曜に」＝その予定と同じ週の火曜（過ぎていたら次の週）
+    day = curDay + ((to.wd + 6) % 7 - (new Date(curDay).getUTCDay() + 6) % 7) * DAY;
+    if (day + time < now) day += 7 * DAY;
+  } else if (to.dom !== null) {                                            // 「20日に」＝その予定と同じ月の20日（過ぎていたら次の月）
+    const at = new Date(curDay), on = (m) => Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + m, to.dom);
+    day = on(on(0) + time < now ? 1 : 0);
+    if (new Date(day).getUTCDate() !== to.dom) return { ask: 'その日にちはカレンダーにありません。もう一度お願いします。' };
+  }
+  let start = day + time;
+  if (to.fromTo && start === cur) { start = day + end; end = null; }       // 10時からの予定に「10時から11時に変更」＝11時へ動かす
+  end = end === null ? start + len : day + end;
+  if (start === cur && end === cur + len) return { ask: 'いまと同じ日時です。予定はそのままです。' };
+  if (end <= now) return { ask: 'もう過ぎた日時です。日にちを確かめて、もう一度お願いします。' };
+  const iso = (ms) => new Date(ms).toISOString().slice(0, 19) + '+09:00';
+  return { start: iso(start), end: iso(end) };
+}
+
+// 予定が1件に決まったあと：触ってよい予定なら、名前と日時を見せて「はい」を待つ
+async function askChange(session, replyToken, want, ev) {
+  const reply = (m) => lineClient.replyMessage(replyToken, m);
+  const del = want.op === 'delete';
+  if (ev.fixed || (!del && isAllDay(ev))) {
+    return reply(`「${ev.title}」は、ここでは${del ? '消せない' : '変えられない'}予定です（くり返しの予定・人を招いた予定${del ? '' : '・終日の予定'}など）。\nカレンダーのアプリでお願いします。`);
+  }
+  const label = eventLabel(ev);
+  if (del) {
+    setPending(session, 'calendar_delete', { eventId: ev.id, title: ev.title, label });
+    return reply(`この予定をカレンダーから消してよいですか？\n\n${ev.title}\n${label}`);
+  }
+  if (!want.to) {
+    setPending(session, 'calendar_when', { event: ev });
+    return reply(`${ev.title}\n${label}\n\nいつに変えますか？\n「11時」「1/14の15時」のように送ってください。`);
+  }
+  const next = newTime(ev, want.to);
+  if (next.ask) return reply(next.ask);
+  let hit = [];
+  try { hit = (await calendarClient.checkConflict(next.start, next.end)).filter(c => c.id !== ev.id); } catch (_) { /* 重なりが見られなくても、確認には進む */ }
+  setPending(session, 'calendar_update', { eventId: ev.id, updates: next });
+  return reply(`${hit.length ? `⚠️ 変えたあとの時間に「${hit.map(c => c.title).join('、')}」が入っています。\n\n` : ''}` +
+    `この予定を変えてよいですか？\n\n${ev.title}\nいま：${label}\n変更後：${eventLabel(next)}`);
+}
+
+// 「明日の歯医者を消して」「明日の歯医者を11時に変更して」。ちがう話なら false を返して、いままでの読み方に進む
+async function changeEvent(session, replyToken, userMessage) {
+  const want = ai.readChange(userMessage);
+  if (!want) return false;
+  const reply = (m) => lineClient.replyMessage(replyToken, m);
+  session.lastMessages.push({ role: 'user', content: userMessage });
+  if (session.lastMessages.length > 4) session.lastMessages.shift();
+  if (want.ask) { await reply(want.ask); return true; }
+  try {
+    const found = await findTargets(want);
+    // 消すときに「予定」と言われていなければ、TODO も探す（日にち付きで予定が見つかったときは、名前がそっくり入る TODO だけ）
+    const seeTodo = want.op === 'delete' && !want.onlyEvent && !!want.full;
+    const dated = want.date !== null || want.time !== null;
+    const todos = seeTodo ? findTodos(await todo.list('pending'), want.full, !(dated && found.length)) : [];
+    if (found.length && todos.length) {
+      await reply(`予定とTODOの両方に見つかりました。どちらを消しますか？\n📅 予定なら：${want.full}の予定を消して\n📋 TODOなら：TODOの${want.full}を消して`);
+    } else if (todos.length) {
+      setPending(session, 'todo_delete_by_title', { toDelete: todos });
+      await reply(`以下の${todos.length}件のTODOを削除しますか？\n━━━━━━━━━━\n${todos.map(t => `・${t.title}`).join('\n')}`);
+    } else if (!found.length) {
+      const where = !want.date ? 'これから3か月の間' : want.days > 1 ? `${dateLabel(want.date)}から${want.days}日の間` : dateLabel(want.date);
+      await reply(`${where}に、${want.name ? `「${want.name}」の予定` : 'その予定'}は見つかりませんでした。${seeTodo ? '\nTODOにもありませんでした。' : ''}\n\n「明日の予定」「TODO見せて」で、名前を確かめられます。`);
+    } else if (found.length === 1 || found.every(e => e.fixed)) {
+      await askChange(session, replyToken, want, found[0]);
+    } else {
+      const events = [...found.filter(e => !e.fixed), ...found.filter(e => e.fixed)].slice(0, 5);
+      setPending(session, 'calendar_pick', { want, events });
+      await reply(`予定が${found.length}件あります。どれを${want.op === 'delete' ? '消す' : '変える'}か、番号で返してください。\n\n` +
+        events.map((e, i) => `${i + 1}. ${eventLabel(e)} ${e.title}`).join('\n') +
+        (found.length > 5 ? '\n\n（5件だけ出しています。ほかの予定は、日にちを付けて送ってください）' : ''));
+    }
+  } catch (e) {
+    logger.error('dispatcher', 'event change error', { error: e.message });
+    await reply('カレンダーを読めませんでした。少し待ってから、もう一度お願いします。');
+  }
+  return true;
+}
+
+// 「2」「②」「2番」「2を消して」→ 2。番号と読めなければ 0
+function pickNumber(text) {
+  const m = text.normalize('NFKC').trim().match(/^(\d{1,2}) ?(?:番目|番|つ目|個目)?(?:の(?:予定|やつ|ほう|方)?)?(?:を|で|に)? ?(?:消して|けして|削除(?:して)?|変更(?:して)?|変えて|お願い(?:します)?|です)?(?:ください)?[。!、\s]*$/);
+  return m ? Number(m[1]) : 0;
 }
 
 async function executePending(session, replyToken) {
@@ -251,12 +393,13 @@ async function executePending(session, replyToken) {
     }
 
     case 'calendar_delete': {
-      const { eventId } = pendingData;
+      const { eventId, title, label } = pendingData;
       try {
         await calendarClient.deleteEvent(eventId);
-        await lineClient.replyMessage(replyToken, '🗑 削除しました');
+        await lineClient.replyMessage(replyToken, `🗑 カレンダーから消しました\n${title}\n${label}\n\nまちがえたときは、30日以内ならパソコンの Google カレンダーの「ゴミ箱」から戻せます。`);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `削除に失敗しました: ${e.message}`);
+        logger.error('dispatcher', 'event delete error', { error: e.message });
+        await lineClient.replyMessage(replyToken, `消せませんでした。カレンダーのアプリで確かめてください。\n${title}\n${label}`);
       }
       return;
     }
@@ -276,10 +419,10 @@ async function executePending(session, replyToken) {
       const { eventId, updates } = pendingData;
       try {
         const result = await calendarClient.updateEvent(eventId, updates);
-        const label = formatEventLabel({ start: result.event.start, end: result.event.end });
-        await lineClient.replyMessage(replyToken, `✅ 変更しました\n${result.event.title}\n${label}`);
+        await lineClient.replyMessage(replyToken, `✅ 予定を変えました\n${result.event.title}\n${eventLabel(result.event)}`);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `変更に失敗しました: ${e.message}`);
+        logger.error('dispatcher', 'event update error', { error: e.message });
+        await lineClient.replyMessage(replyToken, '変えられませんでした。カレンダーのアプリで確かめてください。');
       }
       return;
     }
@@ -470,19 +613,43 @@ async function handleMessage(userId, userMessage, replyToken) {
   // 確認の返事（「はい」とはっきり読めたときだけ実行する）
   if (session.pendingAction) {
     const answer = userMessage.trim();
-    const isDelete = session.pendingAction.includes('delete');
-    if (AFFIRMATIVE.test(answer) || (isDelete && DELETE_WORD.test(answer))) {
+    const kind = session.pendingAction, isDelete = kind.includes('delete');
+    const picking = kind === 'calendar_pick', timing = kind === 'calendar_when';   // 番号・日時を聞いているとき（「はい」では何も動かさない）
+    if (picking) {
+      const { want, events } = session.pendingData, ev = events[pickNumber(answer) - 1];
+      if (ev) {
+        clearPending(session);
+        await askChange(session, replyToken, want, ev);
+        return;
+      }
+    }
+    if (timing) {
+      const to = ai.readWhen(answer), { event } = session.pendingData;
+      if (to && to.ask) { await lineClient.replyMessage(replyToken, to.ask); return; }
+      if (to) {
+        clearPending(session);
+        await askChange(session, replyToken, { op: 'update', to }, event);
+        return;
+      }
+    }
+    const bare = answer.replace(/^(?:はい|うん|ええ|ok)[、,。\s]*/i, '');
+    const yes = AFFIRMATIVE.test(answer), unsure = isDelete && yes && UNSURE.test(answer);
+    const same = (isDelete && DELETE_WORD.test(bare)) || (kind === 'calendar_update' && /^(?:変更|変えて|かえて)(?:して|ください|お願い|します|[!！。、\s])*$/.test(bare));
+    if (!picking && !timing && !unsure && (yes || same)) {
       await executePending(session, replyToken);
       return;
     }
-    if (NEGATIVE.test(answer) || DELETE_WORD.test(answer)) {
+    if (NEGATIVE.test(answer) || (!isDelete && !picking && DELETE_WORD.test(answer))) {
       clearPending(session);
-      await lineClient.replyMessage(replyToken, 'キャンセルしました');
+      await lineClient.replyMessage(replyToken, kind === 'calendar_delete' ? '消さずに、そのままにしました'
+        : timing || picking || kind === 'calendar_update' ? 'やめました。予定はそのままです' : 'キャンセルしました');
       return;
     }
     // 短い返事で読めないときは聞き直す。長ければ新しい指示とみなし、前の確認は取り消す（あとの「OK」で登録されないように）
-    if (answer.length <= 8 && !/予定|スケジュール|カレンダー|TODO|タスク|やること|完了|終わった|[日月週]/i.test(answer)) {
-      await lineClient.replyMessage(replyToken, '「はい」か「いいえ」で返してください');
+    if (unsure || (answer.length <= 8 && !/予定|スケジュール|カレンダー|TODO|タスク|やること|完了|終わった|[日月週]/i.test(answer))) {
+      await lineClient.replyMessage(replyToken, unsure ? '消してよければ「はい」、やめるなら「いいえ」と送ってください'
+        : picking ? '番号で返してください（やめるときは「いいえ」）'
+        : timing ? '「11時」「1/14の15時」のように送ってください（やめるときは「いいえ」）' : '「はい」か「いいえ」で返してください');
       return;
     }
     clearPending(session);
@@ -529,6 +696,9 @@ async function handleMessage(userId, userMessage, replyToken) {
     }
     return;
   }
+
+  // 予定を消す・変える（TODO と書かれていない「牛乳を消して」も、ここで TODO を探す）
+  if (ai.noAi && await changeEvent(session, replyToken, userMessage)) return;
 
   // 「タスク名 + 消して/けして/削除して」→ TODOキーワードなしでも削除処理（例：「アパート挨拶けして」）
   if (/消して|けして|削除/.test(userMessage) && !/メール|カレンダー|予定/.test(userMessage)) {

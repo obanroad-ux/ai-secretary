@@ -173,10 +173,38 @@ class GoogleCalendarClient {
     });
   }
 
+  // 消す・変える予定を探す。くり返しの予定・人を招いた予定・Gmail などから入った予定は fixed（ほかの日や、ほかの人に響くので触らない）
+  async findEvents(date, days) {
+    return withRetry(async () => {
+      const calendar = await this._getCalendar();
+      const from = Date.parse(`${date}T00:00:00+09:00`);
+      const res = await calendar.events.list({
+        calendarId: this.calendarId,
+        timeMin: new Date(from).toISOString(),
+        timeMax: new Date(from + days * 86400000).toISOString(),
+        singleEvents: true,
+        orderBy: 'startTime',
+        maxResults: 2500,
+      });
+      return (res?.data?.items || []).map(e => ({
+        id: e.id,
+        title: e.summary || '（タイトルなし）',
+        start: e.start?.dateTime || e.start?.date,
+        end: e.end?.dateTime || e.end?.date,
+        fixed: !!(e.recurringEventId || e.recurrence || e.attendees?.length || e.locked ||
+          (e.eventType && e.eventType !== 'default') || (e.organizer && !e.organizer.self)),
+      }));
+    });
+  }
+
   async deleteEvent(eventId) {
     return withRetry(async () => {
       const calendar = await this._getCalendar();
-      await calendar.events.delete({ calendarId: this.calendarId, eventId });
+      try {
+        await calendar.events.delete({ calendarId: this.calendarId, eventId });
+      } catch (e) {
+        if (![404, 410].includes(Number(e?.response?.status || e?.code))) throw e; // もう消えているなら、それでよい
+      }
       return { success: true };
     });
   }
