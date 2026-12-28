@@ -2,6 +2,7 @@ require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const { google } = require('googleapis');
 
 const SCOPES = [
@@ -40,10 +41,14 @@ async function main() {
     redirectUri
   );
 
+  // この回だけの合言葉。戻ってきたときに同じか確かめる（別の人の許可を混ぜ込まれないため）
+  const state = crypto.randomBytes(16).toString('hex');
+
   const authUrl = oauth2.generateAuthUrl({
     access_type: 'offline',
     scope: SCOPES,
     prompt: 'consent',
+    state,
   });
 
   console.log('\n以下のURLをブラウザで開いてGoogleアカウントを認証してください:\n');
@@ -58,6 +63,12 @@ async function main() {
         if (urlObj.pathname !== '/oauth/callback') {
           res.writeHead(404);
           res.end();
+          return;
+        }
+
+        if (urlObj.searchParams.get('state') !== state) {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('この許可は受け取れません。node tools/setup.js からやり直してください');
           return;
         }
 
@@ -90,7 +101,7 @@ async function main() {
       }
     });
 
-    server.listen(port, () => {
+    server.listen(port, 'localhost', () => { // このパソコンの中からだけ受け取る
       console.log(`ローカルサーバー起動中 (port: ${port}) — ブラウザで認証してください`);
     });
 
@@ -98,11 +109,10 @@ async function main() {
   });
 
   console.log('\n✅ Google認証が完了しました！');
-  console.log('Render.comの環境変数 RENDER_GOOGLE_TOKEN_JSON に');
-  console.log('以下をそのままコピーして貼り付けてください:\n');
-
-  const tokenContent = fs.readFileSync(TOKEN_PATH, 'utf8');
-  console.log(tokenContent);
+  console.log('鍵は、tokens フォルダの google_token.json に入りました（画面には出しません）。');
+  console.log('Render.com の環境変数 RENDER_GOOGLE_TOKEN_JSON には、このファイルをメモ帳で開き、');
+  console.log('{ から } まで全部をコピーして貼り付けてください。');
+  console.log('※ 中身は、チャットやメールには貼らないでください。');
 
   console.log('\nその後: node tools/test_line.js でLINE接続を確認してください。');
 }
