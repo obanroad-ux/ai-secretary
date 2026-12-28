@@ -1,5 +1,10 @@
+// Google の許可を1回だけ取る道具（このパソコンで動かす）
+// 使い方: node tools/setup.js
+//   Google の画面で保存した鍵のファイル（client_secret で始まる .json）を、ダウンロードフォルダから自分で探して使う。
+//   別の場所にあるときは: node tools/setup.js "ファイルの場所"
 require('dotenv').config();
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
@@ -11,113 +16,129 @@ const SCOPES = [
   'https://www.googleapis.com/auth/tasks',
 ];
 
+const REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI || 'http://localhost:3000/oauth/callback';
+const START_URL = new URL('/', REDIRECT_URI).href;
 const TOKEN_PATH = path.join(__dirname, '../tokens/google_token.json');
-const ENV_PATH = path.join(__dirname, '../.env');
+
+function stop(...lines) {
+  console.error('\n❌ ' + lines.join('\n   '));
+  process.exit(1);
+}
+
+// 鍵のファイルを読む。中身は画面に出さない
+function readClient(file) {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const c = j.web || j.installed;
+    if (!c || !c.client_id || !c.client_secret) return null;
+    const ready = !!j.installed || (c.redirect_uris || []).includes(REDIRECT_URI);
+    return { id: c.client_id, secret: c.client_secret, ready, time: fs.statSync(file).mtimeMs };
+  } catch (e) {
+    return null;
+  }
+}
+
+function findClient() {
+  if (process.argv[2]) return readClient(process.argv[2]);
+  if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
+    return { id: process.env.GOOGLE_CLIENT_ID, secret: process.env.GOOGLE_CLIENT_SECRET, ready: true };
+  }
+  const found = [];
+  for (const dir of [path.join(os.homedir(), 'Downloads'), path.join(__dirname, '..')]) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (e) { /* フォルダが無いだけ */ }
+    for (const n of names) {
+      const c = /^client_secret.*\.json$/i.test(n) && readClient(path.join(dir, n));
+      if (c) found.push(c);
+    }
+  }
+  // 戻り先の URL が入っているものを先に、同じなら新しいものを使う
+  found.sort((a, b) => (b.ready - a.ready) || (b.time - a.time));
+  return found[0] || null;
+}
 
 async function main() {
-  // .env の存在確認
-  if (!fs.existsSync(ENV_PATH)) {
-    console.error('.env ファイルが見つかりません。');
-    console.error('.env.example をコピーして各値を記入してください:');
-    console.error('  cp .env.example .env');
-    process.exit(1);
+  const client = findClient();
+  if (!client) {
+    stop('Google の鍵のファイル（client_secret で始まる .json）が見つかりません。',
+      'ダウンロードフォルダに入れてから、もう一度動かしてください。');
+  }
+  console.log('\n鍵のファイルを見つけました（中身は画面に出しません）。');
+  if (!client.ready) {
+    console.log('※ Google の画面で redirect_uri_mismatch と出たら、クライアントの編集画面の');
+    console.log(`   「承認済みのリダイレクト URI」に ${REDIRECT_URI} を足してください。`);
   }
 
-  // 必要な環境変数の確認
-  const required = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'];
-  const missing = required.filter(k => !process.env[k]);
-  if (missing.length > 0) {
-    console.error('以下の環境変数が .env に設定されていません:');
-    missing.forEach(k => console.error(`  ${k}`));
-    process.exit(1);
-  }
-
-  const redirectUri = process.env.GOOGLE_REDIRECT_URI || 'http://localhost:3000/oauth/callback';
-  const port = new URL(redirectUri).port || 3000;
-
-  const oauth2 = new google.auth.OAuth2(
-    process.env.GOOGLE_CLIENT_ID,
-    process.env.GOOGLE_CLIENT_SECRET,
-    redirectUri
-  );
+  const oauth2 = new google.auth.OAuth2(client.id, client.secret, REDIRECT_URI);
 
   // この回だけの合言葉。戻ってきたときに同じか確かめる（別の人の許可を混ぜ込まれないため）
   const state = crypto.randomBytes(16).toString('hex');
+  const authUrl = oauth2.generateAuthUrl({ access_type: 'offline', scope: SCOPES, prompt: 'consent', state });
 
-  const authUrl = oauth2.generateAuthUrl({
-    access_type: 'offline',
-    scope: SCOPES,
-    prompt: 'consent',
-    state,
-  });
+  const { hostname, port, pathname } = new URL(REDIRECT_URI);
 
-  console.log('\n以下のURLをブラウザで開いてGoogleアカウントを認証してください:\n');
-  console.log(authUrl);
-  console.log('\nブラウザで認証後、自動的にトークンが保存されます...\n');
+  const server = http.createServer(async (req, res) => {
+    const page = (code, title, text) => {
+      res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'no-referrer', Connection: 'close' });
+      res.end(`<!doctype html><meta charset="utf-8"><title>${title}</title><h2>${title}</h2><p>${text}</p>`);
+    };
+    const again = `もう一度 <a href="/">${START_URL}</a> を開いてください。`;
 
-  // 一時サーバーを起動してコールバックを受け取る
-  await new Promise((resolve, reject) => {
-    const server = http.createServer(async (req, res) => {
-      try {
-        const urlObj = new URL(req.url, `http://localhost:${port}`);
-        if (urlObj.pathname !== '/oauth/callback') {
-          res.writeHead(404);
-          res.end();
-          return;
-        }
+    const url = new URL(req.url, REDIRECT_URI);
+    if (url.pathname === '/') { // 入口：Google の許可の画面へ送る
+      res.writeHead(302, { Location: authUrl, Connection: 'close' });
+      return res.end();
+    }
+    if (url.pathname !== pathname) return page(404, 'このページはありません', again);
+    if (url.searchParams.get('state') !== state) return page(400, 'この許可は受け取れません', again);
+    if (!url.searchParams.get('code')) {
+      console.log('許可は取れていません（画面で取り消した、など）。やり直すときは、もう一度開いてください。');
+      return page(400, '許可は取れていません', again);
+    }
 
-        if (urlObj.searchParams.get('state') !== state) {
-          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end('この許可は受け取れません。node tools/setup.js からやり直してください');
-          return;
-        }
+    try {
+      const { tokens } = await oauth2.getToken(url.searchParams.get('code'));
 
-        const code = urlObj.searchParams.get('code');
-        if (!code) {
-          res.writeHead(400);
-          res.end('code がありません');
-          return;
-        }
-
-        const { tokens } = await oauth2.getToken(code);
-
-        // tokensディレクトリ作成
-        const tokensDir = path.join(__dirname, '../tokens');
-        if (!fs.existsSync(tokensDir)) fs.mkdirSync(tokensDir);
-
-        // refresh_token_created_at を付与して保存（7日期限チェック用）
-        const tokenWithMeta = { ...tokens, refresh_token_created_at: Date.now() };
-        fs.writeFileSync(TOKEN_PATH, JSON.stringify(tokenWithMeta, null, 2));
-
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end('<h2>✅ Google認証完了。このブラウザタブを閉じてください。</h2>');
-
-        server.close();
-        resolve(tokens);
-      } catch (err) {
-        res.writeHead(500);
-        res.end('エラー: ' + err.message);
-        reject(err);
+      // Google の画面では、許可を1つずつ外せる。足りないまま進むと、あとで動かない
+      const got = tokens.scope ? tokens.scope.split(' ') : SCOPES;
+      if (SCOPES.some(s => !got.includes(s)) || !tokens.refresh_token) {
+        console.log('許可のチェックが足りません。予定と ToDo の両方にチェックを入れて、やり直してください。');
+        return page(400, '許可のチェックが足りません', '予定（カレンダー）と ToDo の両方にチェックを入れてください。' + again);
       }
-    });
 
-    server.listen(port, 'localhost', () => { // このパソコンの中からだけ受け取る
-      console.log(`ローカルサーバー起動中 (port: ${port}) — ブラウザで認証してください`);
-    });
+      // Render には、このファイル1つを貼るだけで済むように、鍵のファイルの分もまとめる
+      fs.mkdirSync(path.dirname(TOKEN_PATH), { recursive: true });
+      fs.writeFileSync(TOKEN_PATH, JSON.stringify({
+        ...tokens,
+        client_id: client.id,
+        client_secret: client.secret,
+        refresh_token_created_at: Date.now(),
+      }));
 
-    server.on('error', reject);
+      page(200, '✅ Google の許可が取れました', 'このタブは閉じて大丈夫です。');
+      console.log('\n✅ Google認証が完了しました！');
+      console.log('鍵は、tokens フォルダの google_token.json に入りました（画面には出しません）。');
+      console.log('このファイルの中身は、チャットやメールには貼らないでください。');
+      if (tokens.refresh_token_expires_in) {
+        console.log('※ この許可には期限があります。Google の画面が「テスト」のままになっていないか確かめてください。');
+      }
+      setTimeout(() => process.exit(0), 500);
+    } catch (err) {
+      console.error('うまくいきませんでした:', err.message);
+      page(500, 'うまくいきませんでした', again);
+    }
   });
 
-  console.log('\n✅ Google認証が完了しました！');
-  console.log('鍵は、tokens フォルダの google_token.json に入りました（画面には出しません）。');
-  console.log('Render.com の環境変数 RENDER_GOOGLE_TOKEN_JSON には、このファイルをメモ帳で開き、');
-  console.log('{ から } まで全部をコピーして貼り付けてください。');
-  console.log('※ 中身は、チャットやメールには貼らないでください。');
+  server.on('error', err => stop(err.code === 'EADDRINUSE'
+    ? `${port}番の入口を、ほかのプログラムが使っています。それを閉じてから、もう一度動かしてください。`
+    : err.message));
 
-  console.log('\nその後: node tools/test_line.js でLINE接続を確認してください。');
+  server.listen(port || 80, hostname, () => { // このパソコンの中からだけ受け取る
+    console.log(`\nいつもの Chrome で、次の住所を開いてください: ${START_URL}`);
+    console.log('（許可が終わると、ここに「Google認証が完了しました」と出ます）');
+  });
+
+  setTimeout(() => stop('20分たったので止めました。もう一度動かしてください。'), 20 * 60 * 1000).unref();
 }
 
-main().catch(err => {
-  console.error('エラー:', err.message);
-  process.exit(1);
-});
+main().catch(err => stop(err.message));
