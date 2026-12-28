@@ -13,16 +13,18 @@ const lineClient = new LineClient();
 const calendarClient = new GoogleCalendarClient();
 const gmailClient = new GmailClient();
 
-// 止めている機能：メールは見るだけ・予定の削除と変更はしない（calendar.events の許可には消す・変える力も含まれるため、ここで止める）
+// 止めている機能：メールは使わない（LINE にメールの中身を出さないため）・予定の削除と変更はしない（calendar.events の許可には消す・変える力も含まれるため、ここで止める）
 const STOPPED = async () => { throw new Error('この機能は止めています'); };
 calendarClient.searchEvents = STOPPED; calendarClient.deleteEvent = STOPPED; calendarClient.updateEvent = STOPPED;
+gmailClient.listUnread = STOPPED; gmailClient.readMessage = STOPPED;
 gmailClient.createDraft = STOPPED; gmailClient.sendDraft = STOPPED; gmailClient.archiveMessage = STOPPED;
+const MAIL_STOPPED = 'メールの機能は止めています。\nメールは Gmail のアプリで見てください。\n\nできること:\n📅 予定の確認・追加\n📋 TODOの管理';
 
 // Unknown reply variants
 const UNKNOWN_REPLIES = [
-  'すみません、もう少し詳しく教えていただけますか？\n\n例:\n・「明日の予定教えて」\n・「未読メール見せて」\n・「TODOに○○を追加して」',
-  '申し訳ございません、うまく理解できませんでした。別の言い方でお試しください。\n\n例:\n・「今週の予定は？」\n・「田中さんへのメールを下書きして」',
-  'もう一度教えていただけますか？\n\nできること:\n📅 予定の確認・追加・変更・削除\n📧 メールの確認・返信下書き\n📋 TODOの管理',
+  'すみません、もう少し詳しく教えていただけますか？\n\n例:\n・「明日の予定教えて」\n・「明日10時に歯医者を入れて」\n・「TODOに○○を追加して」',
+  '申し訳ございません、うまく理解できませんでした。別の言い方でお試しください。\n\n例:\n・「今週の予定は？」\n・「TODOを見せて」',
+  'もう一度教えていただけますか？\n\nできること:\n📅 予定の確認・追加\n📋 TODOの管理',
 ];
 
 const AFFIRMATIVE = /^(はい|yes|ok|OK|おけ|おk|おK|イエス|よい|よし|いいよ|いいです|送信|する|お願い|おねがい|お願いします|大丈夫|よろしく|確定|登録|追加|削除|合ってる|正しい|それで|問題ない|返信OK|返信ok|送って|やって|けして|消して|消去|削除して|いいよ|ええ|そう|そうして|それで|うん|ん)/i;
@@ -806,14 +808,9 @@ async function dispatch(userId, userMessage, replyToken) {
     return;
   }
 
-  // メールキーワードは確実にメール一覧へ（todo追加・完了などと混同しないよう限定）
+  // メールの機能は止めているので、案内だけ返す
   if (/未読メール|メール見せて|メールチェック|inbox/i.test(userMessage)) {
-    try {
-      const maxCount = parseEmailCount(userMessage);
-      await fetchAndShowEmails(session, replyToken, maxCount);
-    } catch (e) {
-      await lineClient.replyMessage(replyToken, `メールの取得に失敗しました: ${e.message}`);
-    }
+    await lineClient.replyMessage(replyToken, MAIL_STOPPED);
     return;
   }
 
@@ -839,6 +836,15 @@ async function dispatch(userId, userMessage, replyToken) {
   let actions = Array.isArray(intent.actions)
     ? intent.actions
     : [{ action: intent.action || 'unknown', params: intent.params || {}, needs_confirm: false }];
+
+  // メールの指示だけなら案内を返す。ほかの指示が混ざっていれば、メールの分だけ外して続ける
+  if (actions.some(a => String(a.action).startsWith('gmail_'))) {
+    actions = actions.filter(a => !String(a.action).startsWith('gmail_'));
+    if (actions.length === 0) {
+      await lineClient.replyMessage(replyToken, MAIL_STOPPED);
+      return;
+    }
+  }
 
   // 【明示的依頼の原則】ユーザー発話にTODOのみ指示 → calendar_add系を除去
   // ユーザー発話にカレンダーのみ指示 → todo_add系を除去（混入バグ防止）

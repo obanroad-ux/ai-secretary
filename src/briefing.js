@@ -1,6 +1,5 @@
 require('dotenv').config();
 const { GoogleCalendarClient } = require('./calendar');
-const { GmailClient } = require('./gmail');
 const todo = require('./todo');
 const { LineClient, formatCalendarEvents } = require('./line');
 
@@ -70,28 +69,6 @@ function buildWeekMsg(events, fromLabel) {
   return lines.join('\n');
 }
 
-// 未読メールメッセージ
-const EXCLUDE_REAL_ESTATE =
-  '-subject:(物件紹介 OR 新着物件 OR 物件情報 OR 不動産情報 OR 賃貸物件 OR 売買物件 OR マンション情報 OR "物件のご紹介" OR "新着のご案内" OR "おすすめ物件" OR "物件特集" OR テラスハウス OR アパート OR 利回り OR 満室 OR 空室 OR 戸数 OR 収益物件 OR 投資物件)' +
-  ' -from:(homes.co.jp OR suumo.jp OR athome.co.jp OR chintai.com OR realestate)';
-
-async function buildMailMsg(gmailClient) {
-  try {
-    const emails = await gmailClient.listUnread(5, `in:inbox is:unread ${EXCLUDE_REAL_ESTATE}`);
-    if (!emails.length) return '📧 未読メール（受信ボックス）\n━━━━━━━━━━\nなし';
-    const nums = ['①','②','③','④','⑤'];
-    const lines = [`📧 未読メール（${emails.length}件）`, '━━━━━━━━━━'];
-    emails.forEach((e, i) => {
-      const sender = e.from.replace(/<.*>/, '').trim().replace(/"/g, '') || e.from;
-      lines.push(`${nums[i] || `${i+1}.`} ${sender}「${e.subject}」`);
-    });
-    return lines.join('\n');
-  } catch (e) {
-    console.error('[briefing] メール取得エラー:', e.message);
-    return `📧 未読メール: 取得失敗\n（${e.message}）`;
-  }
-}
-
 // TODOメッセージ
 async function buildTodoMsg() {
   try {
@@ -106,7 +83,6 @@ async function buildTodoMsg() {
 // ── 朝8時ブリーフィング ──────────────────────
 async function generateMorning() {
   const cal = new GoogleCalendarClient();
-  const gmail = new GmailClient();
   const now = jstNow();
 
   const todayStr = toDateStr(now);
@@ -119,7 +95,6 @@ async function generateMorning() {
     `おはようございます☀️\n${dateLabel(now)}の朝のブリーフィングです。`,
     buildScheduleMsg(`本日 ${dateLabel(now)}`, todayEvents),
     buildWeekMsg(weekEvents, dateLabel(now)),
-    await buildMailMsg(gmail),
     await buildTodoMsg(),
   ];
 }
@@ -127,7 +102,6 @@ async function generateMorning() {
 // ── 夜20時ブリーフィング ─────────────────────
 async function generateEvening() {
   const cal = new GoogleCalendarClient();
-  const gmail = new GmailClient();
   const now = jstNow();
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
@@ -142,7 +116,6 @@ async function generateEvening() {
     `🌙 ${dateLabel(now)} 夜のブリーフィングです。`,
     buildScheduleMsg(`明日 ${dateLabel(tomorrow)}`, tomorrowEvents),
     buildWeekMsg(weekEvents, dateLabel(tomorrow)),
-    await buildMailMsg(gmail),
     await buildTodoMsg(),
   ];
 }
