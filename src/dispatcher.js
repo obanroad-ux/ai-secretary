@@ -13,6 +13,11 @@ const lineClient = new LineClient();
 const calendarClient = new GoogleCalendarClient();
 const gmailClient = new GmailClient();
 
+// 止めている機能：メールは見るだけ・予定の削除と変更はしない（calendar.events の許可には消す・変える力も含まれるため、ここで止める）
+const STOPPED = async () => { throw new Error('この機能は止めています'); };
+calendarClient.searchEvents = STOPPED; calendarClient.deleteEvent = STOPPED; calendarClient.updateEvent = STOPPED;
+gmailClient.createDraft = STOPPED; gmailClient.sendDraft = STOPPED; gmailClient.archiveMessage = STOPPED;
+
 // Unknown reply variants
 const UNKNOWN_REPLIES = [
   'すみません、もう少し詳しく教えていただけますか？\n\n例:\n・「明日の予定教えて」\n・「未読メール見せて」\n・「TODOに○○を追加して」',

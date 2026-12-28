@@ -47,6 +47,7 @@ app.post('/webhook', async (req, res) => {
     for (const event of parsed.events || []) {
       if (event.type === 'message' && event.message.type === 'text' && event.source.type === 'user') {
         const userId = event.source.userId;
+        if (!process.env.LINE_USER_ID || userId !== process.env.LINE_USER_ID) continue; // 持ち主以外には何もしない
         const userMessage = event.message.text;
         const replyToken = event.replyToken;
         dispatch(userId, userMessage, replyToken).catch(err => {
