@@ -7,8 +7,6 @@ const logger = require('./logger');
 
 const TOKEN_PATH = path.join(__dirname, '../../tokens/google_token.json');
 const REFRESH_MARGIN_MS = 30 * 60 * 1000; // 30分前にプロアクティブリフレッシュ（旧: 10分）
-const REFRESH_TOKEN_WARN_AGE_MS = 5 * 24 * 60 * 60 * 1000; // 5日で警告（余裕を持つ）
-const REFRESH_TOKEN_MAX_AGE_MS = 6 * 24 * 60 * 60 * 1000;  // 6日で危険
 
 function loadTokenJson() {
   if (process.env.RENDER_GOOGLE_TOKEN_JSON) {
@@ -67,26 +65,8 @@ function checkTokenHealth() {
       };
     }
 
-    // refresh_token_created_at ベースのチェック（フォールバック）
-    if (tokenJson.refresh_token_created_at) {
-      const age = Date.now() - tokenJson.refresh_token_created_at;
-      const daysOld = age / 86400000;
-      if (age > REFRESH_TOKEN_MAX_AGE_MS) {
-        return {
-          healthy: false,
-          daysLeft: 0,
-          message: `refresh_tokenが${Math.floor(daysOld)}日経過。失効の可能性が高い`,
-        };
-      }
-      if (age > REFRESH_TOKEN_WARN_AGE_MS) {
-        return {
-          healthy: true,
-          daysLeft: Math.max(0, 7 - Math.floor(daysOld)),
-          message: `refresh_tokenが${Math.floor(daysOld)}日経過。まもなく失効する可能性あり`,
-        };
-      }
-    }
-
+    // 許可した日からの日数だけでは止めない（期限の無い鍵なのに、朝夜の通知が6日で止まるため）。
+    // 本当に切れたときは、鍵を使うところ（getAuthClient）で INVALID_GRANT になる
     return { healthy: true, daysLeft: null, message: 'トークンは正常です' };
   } catch (e) {
     return { healthy: false, daysLeft: null, message: `トークン読み込みエラー: ${e.message}` };
