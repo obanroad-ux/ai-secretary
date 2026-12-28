@@ -22,8 +22,21 @@ function formatTime(isoStr) {
   return new Date(isoStr).toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+// 予定を読めなかったときの文（「予定はありません」と出すと、本当に無い日と見分けがつかないため）
+const READ_FAILED = '⚠️ 予定を読めませんでした\n（予定が無いという意味ではありません。カレンダーのアプリで確かめてください）';
+
+// 読めた分は予定の一覧、読めなかった分は null にする
+function eventsOrNull(results) {
+  return results.map(x => {
+    if (x.status === 'fulfilled') return x.value || [];
+    console.error('[briefing] 予定取得エラー:', x.reason && x.reason.message);
+    return null;
+  });
+}
+
 // 予定リストを1メッセージに整形
 function buildScheduleMsg(label, events) {
+  if (!events) return `📅 ${label}\n━━━━━━━━━━\n${READ_FAILED}`;
   const lines = [`📅 ${label}（${events.length}件）`, '━━━━━━━━━━'];
   if (events.length === 0) {
     lines.push('予定はありません');
@@ -39,6 +52,7 @@ function buildScheduleMsg(label, events) {
 
 // 1週間予定（日付ごとグループ）
 function buildWeekMsg(events, fromLabel) {
+  if (!events) return `📅 ${fromLabel}からの1週間\n━━━━━━━━━━\n${READ_FAILED}`;
   const lines = [`📅 ${fromLabel}からの1週間（${events.length}件）`, '━━━━━━━━━━'];
   if (events.length === 0) {
     lines.push('予定はありません');
@@ -89,7 +103,7 @@ async function generateMorning() {
   const [todayEvents, weekEvents] = await Promise.allSettled([
     cal.listEvents(todayStr, 1),
     cal.listEvents(todayStr, 7),
-  ]).then(r => r.map(x => x.value || []));
+  ]).then(eventsOrNull);
 
   return [
     `おはようございます☀️\n${dateLabel(now)}の朝のブリーフィングです。`,
@@ -110,7 +124,7 @@ async function generateEvening() {
   const [tomorrowEvents, weekEvents] = await Promise.allSettled([
     cal.listEvents(tomorrowStr, 1),
     cal.listEvents(tomorrowStr, 7),
-  ]).then(r => r.map(x => x.value || []));
+  ]).then(eventsOrNull);
 
   return [
     `🌙 ${dateLabel(now)} 夜のブリーフィングです。`,
