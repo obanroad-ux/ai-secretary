@@ -87,7 +87,8 @@ async function list(filter = 'pending') {
       return true;
     });
 
-    return items.map(t => ({
+    // 名前の空いた ToDo は、どんな言葉にも当たってしまう（別の用事を完了にする）ので、相手にしない
+    return items.filter(t => (t.title || '').trim()).map(t => ({
       id: t.id,
       title: t.title,
       due_date: rfcToDueDate(t.due),
