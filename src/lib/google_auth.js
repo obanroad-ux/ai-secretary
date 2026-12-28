@@ -8,12 +8,21 @@ const logger = require('./logger');
 const TOKEN_PATH = path.join(__dirname, '../../tokens/google_token.json');
 const REFRESH_MARGIN_MS = 30 * 60 * 1000; // 30分前にプロアクティブリフレッシュ（旧: 10分）
 
+// JSON.parse の失敗の文には中身の一部（鍵の先頭など）が入るので、そのまま外に出さない
+function parseToken(text) {
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new Error('Googleトークンの形が正しくありません。貼り付けた中身（{ から } まで）を確かめてください');
+  }
+}
+
 function loadTokenJson() {
   if (process.env.RENDER_GOOGLE_TOKEN_JSON) {
-    return JSON.parse(process.env.RENDER_GOOGLE_TOKEN_JSON);
+    return parseToken(process.env.RENDER_GOOGLE_TOKEN_JSON);
   }
   if (fs.existsSync(TOKEN_PATH)) {
-    return JSON.parse(fs.readFileSync(TOKEN_PATH, 'utf8'));
+    return parseToken(fs.readFileSync(TOKEN_PATH, 'utf8'));
   }
   throw new Error('Googleトークンが見つかりません。node tools/setup.js を実行して認証してください');
 }
