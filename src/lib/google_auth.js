@@ -98,12 +98,20 @@ async function getAuthClient() {
     logger.warn('google_auth', health.message);
   }
 
+  // 許可の道具（tools/setup.js）は、鍵のファイルの分も同じ1つにまとめて入れる。無いときだけ環境変数を使う
+  const { client_id, client_secret, ...saved } = tokenJson;
+  const clientId = client_id || process.env.GOOGLE_CLIENT_ID;
+  const clientSecret = client_secret || process.env.GOOGLE_CLIENT_SECRET;
+  if (!clientId || !clientSecret) {
+    throw new Error('Google認証エラー: 鍵のファイルの分が入っていません。node tools/setup.js をやり直してください');
+  }
+
   const oauth2 = new google.auth.OAuth2(
-    process.env.GOOGLE_CLIENT_ID,
-    process.env.GOOGLE_CLIENT_SECRET,
+    clientId,
+    clientSecret,
     process.env.GOOGLE_REDIRECT_URI || 'http://localhost:3000/oauth/callback'
   );
-  oauth2.setCredentials(tokenJson);
+  oauth2.setCredentials(saved);
 
   // プロアクティブリフレッシュ: 期限30分前 OR 期限が不明な場合は毎回リフレッシュ試行
   const expiry = tokenJson.expiry_date;
@@ -134,10 +142,10 @@ async function getAuthClient() {
       if (isInvalidGrant) {
         logger.error('google_auth', 'INVALID_GRANT検出 — refresh_token失効', { error: detail });
         const err = new Error(
-          'INVALID_GRANT: refresh_tokenが失効しました。\n\n' +
-          '【恒久修正】Google Cloud Console > OAuth同意画面 > 公開ステータスを「本番」に変更\n' +
-          '（テストモードではrefresh_tokenが7日で自動失効します）\n\n' +
-          '【応急処置】node tools/setup.js を再実行し、GitHub SecretsとRenderのRENDER_GOOGLE_TOKEN_JSONを両方更新してください'
+          'INVALID_GRANT（Google の許可が切れました）\n\n' +
+          '直し方：パソコンで node tools/setup.js をもう一度動かして許可を取り直し、' +
+          'できた google_token.json の中身を、Render の RENDER_GOOGLE_TOKEN_JSON に入れ直してください。\n' +
+          '（Claude に「LINE秘書の許可が切れた」と言えば、順番に案内します）'
         );
         err.code = 'INVALID_GRANT';
         throw err;
