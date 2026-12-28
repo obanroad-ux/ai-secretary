@@ -6,8 +6,7 @@ const { google } = require('googleapis');
 
 const SCOPES = [
   'https://www.googleapis.com/auth/calendar.events',
-  'https://www.googleapis.com/auth/gmail.readonly',
-  // 'https://www.googleapis.com/auth/gmail.send', // メールは見るだけ（送信の許可は取らない）
+  // メールの許可（gmail.…）は取らない：LINE にメールの中身を出さないため
   'https://www.googleapis.com/auth/tasks',
 ];
 
