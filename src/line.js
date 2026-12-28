@@ -6,6 +6,9 @@ const WEEKDAY_JA = ['日', '月', '火', '水', '木', '金', '土'];
 const MAX_MSG_LENGTH = 4500;
 const MAX_REPLY_MESSAGES = 5;
 
+// 失敗の番号。今の部品（@line/bot-sdk 9）は status に入れてくる
+const codeOf = (e) => e?.status ?? e?.statusCode;
+
 function splitMessage(text, maxLength = MAX_MSG_LENGTH) {
   // Reserve space for page number suffix like "\n（10/10）" = up to 10 chars
   const SUFFIX_RESERVE = 12;
@@ -48,7 +51,7 @@ class LineClient {
       return await this.client.replyMessage({ replyToken, messages });
     } catch (e) {
       // If replyToken expired, fall back to pushMessage
-      if (e?.statusCode === 400 || e?.message?.includes('Invalid reply token')) {
+      if (codeOf(e) === 400 || e?.message?.includes('Invalid reply token')) {
         logger.warn('line', 'replyToken期限切れ、pushMessageにフォールバック');
         for (const part of parts) {
           await this.pushMessage(part).catch(() => {});
@@ -64,7 +67,7 @@ class LineClient {
     try {
       return await this.client.replyMessage({ replyToken, messages });
     } catch (e) {
-      if (e?.statusCode === 400 || e?.message?.includes('Invalid reply token')) {
+      if (codeOf(e) === 400 || e?.message?.includes('Invalid reply token')) {
         logger.warn('line', 'replyMessages: replyToken期限切れ、pushMessageにフォールバック');
         for (const text of texts) {
           await this.pushMessage(text).catch(() => {});
@@ -92,9 +95,9 @@ class LineClient {
       try {
         return await this.client.pushMessage(payload);
       } catch (e) {
-        if (attempt < maxRetries && (e?.statusCode === 429 || e?.statusCode >= 500)) {
-          const wait = e?.statusCode === 429 ? 1000 : 500;
-          logger.warn('line', `pushMessage失敗リトライ ${attempt + 1}`, { status: e?.statusCode });
+        if (attempt < maxRetries && (codeOf(e) === 429 || codeOf(e) >= 500)) {
+          const wait = codeOf(e) === 429 ? 1000 : 500;
+          logger.warn('line', `pushMessage失敗リトライ ${attempt + 1}`, { status: codeOf(e) });
           await new Promise(r => setTimeout(r, wait));
           continue;
         }
