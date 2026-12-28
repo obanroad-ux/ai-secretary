@@ -196,9 +196,9 @@ async function sendTodoReminders(lineClient) {
     const msg = `${label}\n📋 ${t.title}\n期限: ${t.due_date.slice(5).replace('-', '/')}`;
     try {
       await lineClient.pushMessage(msg);
-      console.log(`[reminder] 送信: ${t.title} (${t.due_date})`);
+      console.log('[reminder] 1件送信'); // 名前は書かない（GitHub の記録は誰でも見られる）
     } catch (e) {
-      console.error(`[reminder] 送信失敗: ${t.title}:`, e.message);
+      console.error('[reminder] 送信失敗:', e.message);
     }
   }
 }
@@ -206,7 +206,7 @@ async function sendTodoReminders(lineClient) {
 
 if (require.main === module) {
   run().catch(async err => {
-    console.error(err);
+    console.error('[briefing] 失敗:', err && err.message); // 全部を書くと、通信の中身まで記録に残る恐れがある
     // INVALID_GRANT 発生時はLINEで緊急通知
     if (String(err.message).includes('INVALID_GRANT') || err.code === 'INVALID_GRANT') {
       try {

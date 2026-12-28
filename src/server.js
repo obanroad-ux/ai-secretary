@@ -22,8 +22,6 @@ const lineClient = new LineClient();
 
 // LINE Webhookは生のbodyが必要なため先にraw bodyを保存
 app.use('/webhook', express.raw({ type: 'application/json' }));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
 
 // ============================================================
 // POST /webhook — LINE Webhook受信
@@ -32,8 +30,12 @@ app.post('/webhook', async (req, res) => {
   const signature = req.headers['x-line-signature'];
   const body = req.body;
 
-  // 署名検証
-  if (!lineClient.verifySignature(body, signature)) {
+  // 署名検証（署名が無い・形がおかしい通信では例外になる。不合格として扱わないと、サーバーごと落ちる）
+  let signed = false;
+  try {
+    signed = !!process.env.LINE_CHANNEL_SECRET && lineClient.verifySignature(body, signature);
+  } catch (e) { /* 不合格のまま */ }
+  if (!signed) {
     logger.warn('server', '署名検証失敗');
     return res.status(400).json({ error: 'invalid signature' });
   }
@@ -74,30 +76,7 @@ app.get('/health', (req, res) => {
   });
 });
 
-// ============================================================
-// GET /oauth/callback — Google OAuthコールバック
-// ============================================================
-app.get('/oauth/callback', async (req, res) => {
-  const { code } = req.query;
-  if (!code) return res.status(400).send('code がありません');
-
-  try {
-    const { google } = require('googleapis');
-    const oauth2 = new google.auth.OAuth2(
-      process.env.GOOGLE_CLIENT_ID,
-      process.env.GOOGLE_CLIENT_SECRET,
-      process.env.GOOGLE_REDIRECT_URI || `http://localhost:${PORT}/oauth/callback`
-    );
-    const { tokens } = await oauth2.getToken(code);
-    const tokenPath = path.join(__dirname, '../tokens/google_token.json');
-    fs.writeFileSync(tokenPath, JSON.stringify(tokens, null, 2));
-    logger.info('server', 'トークン保存', { path: tokenPath });
-    res.send('Google認証完了。ブラウザを閉じてください。');
-  } catch (err) {
-    logger.error('server', 'oauth error', { error: err.message });
-    res.status(500).send('認証に失敗しました: ' + err.message);
-  }
-});
+// Google の許可は手元の tools/setup.js だけで取る。外から呼べる /oauth/callback は、使わないので置かない
 
 // ============================================================
 // 起動チェック
@@ -106,7 +85,7 @@ async function startupCheck() {
   const results = [];
   const required = [
     'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_CHANNEL_SECRET',
-    'LINE_USER_ID', 'ANTHROPIC_API_KEY'
+    'LINE_USER_ID'
   ];
   const optional = [
     'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET',

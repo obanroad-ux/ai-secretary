@@ -1,5 +1,5 @@
 require('dotenv').config();
-const ai = require('./ai');
+const ai = require('./rules'); // AI は使わない（お金をかけないため）。AI 版に戻すときは './ai' にして @anthropic-ai/sdk を入れ直す
 const { GoogleCalendarClient } = require('./calendar');
 const { GmailClient } = require('./gmail');
 const todo = require('./todo');
@@ -27,8 +27,11 @@ const UNKNOWN_REPLIES = [
   'もう一度教えていただけますか？\n\nできること:\n📅 予定の確認・追加\n📋 TODOの管理',
 ];
 
-const AFFIRMATIVE = /^(はい|yes|ok|OK|おけ|おk|おK|イエス|よい|よし|いいよ|いいです|送信|する|お願い|おねがい|お願いします|大丈夫|よろしく|確定|登録|追加|削除|合ってる|正しい|それで|問題ない|返信OK|返信ok|送って|やって|けして|消して|消去|削除して|いいよ|ええ|そう|そうして|それで|うん|ん)/i;
-const NEGATIVE = /^(いいえ|no|キャンセル|やめて|やめる|中止|取り消し)/i;
+// 「はい」は、文の最後まで見てはっきり読めたときだけ（「追加で…」「そういえば…」を「はい」と読まないため）
+const YES_WORD = 'はい|はーい|yes|ok|ＯＫ|おけ|おk|オッケー|オーケー|イエス|よい|よし|いい|する|お願い|おねがい|大丈夫|よろしく|確定|登録|追加|合ってる|正しい|それで|問題ない|やって|頼む|了解|どうぞ|ええ|そう|うん|ん|👍|🙆';
+const AFFIRMATIVE = new RegExp(`^(?:${YES_WORD})(?:${YES_WORD}|して|します|です|ます|よ|ね|ください|[!！。、\\s])*$`, 'i');
+const NEGATIVE = /^(いいえ|いや|no|だめ|ダメ|違う|ちがう|キャンセル|やっぱ|やめ|中止|取り消し|取消|いらない|不要|待って|まって)/i;
+const DELETE_WORD = /^(けして|消して|消去|削除)/; // 消す確認なら「はい」、足す確認なら「いいえ」
 
 // 不動産物件紹介メール除外フィルター（1箇所で管理）
 const EXCLUDE_REAL_ESTATE =
@@ -462,17 +465,25 @@ async function dispatch(userId, userMessage, replyToken) {
     // userMessage（ユーザーの回答）はそのまま続けて処理
   }
 
-  // 肯定応答
-  if (session.pendingAction && AFFIRMATIVE.test(userMessage.trim())) {
-    await executePending(session, replyToken);
-    return;
-  }
-
-  // 否定応答
-  if (session.pendingAction && NEGATIVE.test(userMessage.trim())) {
+  // 確認の返事（「はい」とはっきり読めたときだけ実行する）
+  if (session.pendingAction) {
+    const answer = userMessage.trim();
+    const isDelete = session.pendingAction.includes('delete');
+    if (AFFIRMATIVE.test(answer) || (isDelete && DELETE_WORD.test(answer))) {
+      await executePending(session, replyToken);
+      return;
+    }
+    if (NEGATIVE.test(answer) || DELETE_WORD.test(answer)) {
+      clearPending(session);
+      await lineClient.replyMessage(replyToken, 'キャンセルしました');
+      return;
+    }
+    // 短い返事で読めないときは聞き直す。長ければ新しい指示とみなし、前の確認は取り消す（あとの「OK」で登録されないように）
+    if (answer.length <= 8 && !/予定|スケジュール|カレンダー|TODO|タスク|やること|完了|終わった|[日月週]/i.test(answer)) {
+      await lineClient.replyMessage(replyToken, '「はい」か「いいえ」で返してください');
+      return;
+    }
     clearPending(session);
-    await lineClient.replyMessage(replyToken, 'キャンセルしました');
-    return;
   }
 
   // 「ドラフトに署名/本文を追加」→ 現在の下書きを更新して再プレビュー
@@ -520,7 +531,7 @@ async function dispatch(userId, userMessage, replyToken) {
   // 「タスク名 + 消して/けして/削除して」→ TODOキーワードなしでも削除処理（例：「アパート挨拶けして」）
   if (/消して|けして|削除/.test(userMessage) && !/メール|カレンダー|予定/.test(userMessage)) {
     const keyword = userMessage
-      .replace(/消して|けして|削除して?/g, '')
+      .replace(/消して|けして|削除して?|の?(?:TODO|タスク)の?/gi, '')
       .replace(/[をがはもで]/g, '')
       .trim();
     if (keyword.length > 1) {
@@ -696,7 +707,7 @@ async function dispatch(userId, userMessage, replyToken) {
       // タイトルが抽出できなかった場合はAIへフォールスルー
     }
 
-    if (/追加|ついか|加えて|入れて|add|登録/i.test(userMessage)) {
+    if (!ai.noAi && /追加|ついか|加えて|入れて|add|登録/i.test(userMessage)) { // AI なし版では rules.js が読む
       // シンプルな1件追加（「TODOに〇〇を追加」形式）のみ直接処理
       // 複数項目・リマインド付きはAIへフォールスルー
       const flat = userMessage.replace(/\n|\r/g, ' ').trim();
@@ -781,8 +792,9 @@ async function dispatch(userId, userMessage, replyToken) {
     // それ以外はAIへフォールスルー（複雑な要求はAIが解釈）
   }
 
-  // カレンダーキーワード → スケジュール表示（AI誤解釈防止）
+  // カレンダーキーワード → スケジュール表示（AI誤解釈防止。AI なし版では rules.js が日にちまで読むので通さない）
   if (
+    !ai.noAi &&
     /スケジュール|予定|カレンダー/.test(userMessage) &&
     /確認|見せて|出して|チェック|教えて|表示|一覧/.test(userMessage) &&
     !/追加|登録|作成|変更|削除|入れて/.test(userMessage) &&
