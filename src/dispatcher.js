@@ -8,7 +8,7 @@ const briefing = require('./briefing');
 const logger = require('./lib/logger');
 
 const sessions = new Map();
-const processingUsers = new Map(); // userId -> timestamp
+const turns = new Map(); // userId -> いま読んでいる1通（終わるまで、次の1通は順番を待つ）
 const lineClient = new LineClient();
 const calendarClient = new GoogleCalendarClient();
 const gmailClient = new GmailClient();
@@ -424,15 +424,17 @@ async function resolveActionText(actionItem, session, userMessage) {
   }
 }
 
-async function dispatch(userId, userMessage, replyToken) {
-  // Check cooldown (3 second debounce per user)
-  const lastProcess = processingUsers.get(userId);
-  if (lastProcess && Date.now() - lastProcess < 3000) {
-    await lineClient.replyMessage(replyToken, '処理中です、少々お待ちください ⏳');
-    return;
-  }
-  processingUsers.set(userId, Date.now());
+// 続けて送られても、前の1通が終わってから、順番に全部読む（読まずに捨てると、確認への「はい」が消えるため）。
+// 前の1通が止まってしまっても、20秒たてば次へ進む
+function dispatch(userId, userMessage, replyToken) {
+  const before = turns.get(userId) || Promise.resolve();
+  const limit = new Promise(r => setTimeout(r, 20 * 1000).unref());
+  const turn = Promise.race([before.catch(() => {}), limit]).then(() => handleMessage(userId, userMessage, replyToken));
+  turns.set(userId, turn);
+  return turn;
+}
 
+async function handleMessage(userId, userMessage, replyToken) {
   const session = getSession(userId);
 
   // Check pendingAction expiry (5 minutes)

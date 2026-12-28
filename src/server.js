@@ -88,8 +88,7 @@ async function startupCheck() {
     'LINE_USER_ID'
   ];
   const optional = [
-    'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET',
-    'RENDER_GOOGLE_TOKEN_JSON'
+    'RENDER_GOOGLE_TOKEN_JSON' // Google の鍵は、全部この1つにまとまっている（tools/setup.js）
   ];
 
   for (const key of required) {

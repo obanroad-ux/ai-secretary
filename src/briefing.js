@@ -212,13 +212,7 @@ if (require.main === module) {
       try {
         const emergencyLine = new LineClient();
         await emergencyLine.pushMessages([
-          '🚨【要対応】Googleトークンが失効しました\n\n' +
-          '【恒久修正】Google Cloud Console > OAuth同意画面\n' +
-          '→ 公開ステータスを「本番」に変更\n' +
-          '（テストモードでは7日で自動失効します）\n\n' +
-          '【応急処置】node tools/setup.js を再実行し、\n' +
-          'GitHub SecretsとRenderの\n' +
-          'RENDER_GOOGLE_TOKEN_JSONを両方更新してください'
+          '🚨 朝夜の通知を送れませんでした\n' + err.message
         ]);
       } catch (_) { /* 通知失敗は無視 */ }
     }
