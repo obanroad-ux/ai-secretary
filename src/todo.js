@@ -94,7 +94,7 @@ async function list(filter = 'pending') {
       due_date: rfcToDueDate(t.due),
       priority: decodePriority(t.notes),
       completed: t.status === 'completed',
-    }));
+    })).sort((x, y) => (x.due_date || '9999').localeCompare(y.due_date || '9999')); // 期限の近い順（期限なしは後ろ）。Google は「最後にさわった順」で返すため
   } catch (e) {
     logger.error('todo', 'list失敗', { error: e.message });
     throw e;
