@@ -50,15 +50,11 @@ class LineClient {
     try {
       return await this.client.replyMessage({ replyToken, messages });
     } catch (e) {
-      // If replyToken expired, fall back to pushMessage
-      if (codeOf(e) === 400 || e?.message?.includes('Invalid reply token')) {
-        logger.warn('line', 'replyToken期限切れ、pushMessageにフォールバック');
-        for (const part of parts) {
-          await this.pushMessage(part).catch(() => {});
-        }
-        return;
+      // 返事の券が切れた・LINE の不調など。ふつうの送信に切りかえる（それもだめなら、記録に残すだけ）
+      logger.warn('line', '返事を送れなかったので、ふつうの送信に切りかえます', { status: codeOf(e) });
+      for (const part of parts) {
+        await this.pushMessage(part).catch((err) => logger.error('line', '返事を届けられませんでした', { status: codeOf(err) }));
       }
-      throw e;
     }
   }
 

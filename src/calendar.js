@@ -1,4 +1,5 @@
 require('dotenv').config();
+const crypto = require('crypto');
 const { google } = require('googleapis');
 const { getAuthClient } = require('./lib/google_auth');
 const logger = require('./lib/logger');
@@ -119,28 +120,23 @@ class GoogleCalendarClient {
     if (new Date(start) >= new Date(end)) {
       throw new Error('終了時刻が開始時刻より前または同じです');
     }
+    const id = crypto.randomBytes(16).toString('hex'); // 予定の番号を先に決める。返事だけが届かずにやり直しても、2つにならない
     return withRetry(async () => {
       const calendar = await this._getCalendar();
       const requestBody = {
+        id,
         summary: title,
         description,
         start: { dateTime: start, timeZone: 'Asia/Tokyo' },
         end: { dateTime: end, timeZone: 'Asia/Tokyo' },
       };
       if (location) requestBody.location = location;
-      const res = await calendar.events.insert({
-        calendarId: this.calendarId,
-        requestBody,
-      });
-      return {
-        success: true,
-        event: {
-          id: res?.data?.id,
-          title: res?.data?.summary,
-          start: res?.data?.start?.dateTime,
-          end: res?.data?.end?.dateTime,
-        },
-      };
+      try {
+        await calendar.events.insert({ calendarId: this.calendarId, requestBody });
+      } catch (e) {
+        if (Number(e?.response?.status || e?.code) !== 409) throw e; // 409＝前の1回で、もう入っている
+      }
+      return { success: true, event: { id, title, start, end } };
     });
   }
 

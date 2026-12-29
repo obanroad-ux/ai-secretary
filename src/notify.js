@@ -21,10 +21,12 @@ const SLOTS = [
 ];
 const LOOK_EVERY_MS = 30 * 1000; // 時計を見る間隔
 const WINDOW_MIN = 30;           // この分数を過ぎたら、その回は送らない
-const MAX_TRIES = 10;            // 1回のお知らせで試す数
+const MAX_TRIES = 10;            // この回数までは、見回りのたびに試す
+const SLOW_MS = 2 * 60 * 1000;   // そのあとは、枠の終わりまで2分おきに試す（LINE の不調が続くとき）
 const READ_TRIES = 4;            // 予定を読めないとき、この回数までは読み直しを待つ
 const JOB_LIMIT_MS = 60 * 1000;  // 1回の作業がこれより長いときは、いったんあきらめて次の見回りでやり直す
 const MAX_LINES = 15;            // 1通に並べる数
+const SOON_DAYS = 7;             // 朝に並べる ToDo は、期限切れと、この日数の先まで（残りは件数だけ）
 
 // ── 日本時間（サーバーの時計の設定に左右されないよう、9時間足して UTC の読み方で読む）──
 const DAY = 24 * 3600 * 1000;
@@ -51,8 +53,8 @@ function eventLine(e, date) {
   return from || to ? `${from}〜${to}　${title}` : `終日　${title}`;
 }
 
-function todoLine(t) {
-  return `・${clip(t.title)}${t.due_date ? `（${Number(t.due_date.slice(5, 7))}/${Number(t.due_date.slice(8, 10))}まで）` : ''}`;
+function todoLine(t, i) {
+  return `${i + 1}. ${clip(t.title)}${t.due_date ? `（${Number(t.due_date.slice(5, 7))}/${Number(t.due_date.slice(8, 10))}まで）` : ''}`;
 }
 
 function listText(lines, more) {
@@ -65,12 +67,13 @@ function listText(lines, more) {
  * @param {'morning'|'evening'} kind 朝＝今日の予定と ToDo／夜＝明日の予定
  * @param {number} now 今の時刻（ミリ秒）
  * @param {boolean} anyway true＝読めなくても「読めませんでした」と書いて作る／false＝読めなければ null（あとで読み直す）
+ * @returns {{message: object, numbered: object[]}|null} numbered＝番号を付けて並べた ToDo（「1番を完了」で使う）
  */
 async function build(kind, now, anyway) {
   const morning = kind === 'morning';
   const date = ymd(morning ? now : now + DAY);
   const day = morning ? '今日' : '明日';
-  let events = null, todos = null, expired = false;
+  let events = null, todos = null, expired = false, numbered = [];
 
   try {
     events = await new GoogleCalendarClient().listEvents(date, 1);
@@ -105,15 +108,21 @@ async function build(kind, now, anyway) {
     if (!todos) blocks.push('ToDo を読めませんでした');
     else if (!todos.length) blocks.push('ToDo はありません');
     else {
-      // 期限の近い順。期限の無いものは後ろに、もとの順のまま
-      const far = '9999';
-      const sorted = todos.map((t, i) => [t, i]).sort((a, b) => (a[0].due_date || far).localeCompare(b[0].due_date || far) || a[1] - b[1]).map(x => x[0]);
-      blocks.push(`ToDo（${todos.length}件）\n` + listText(sorted.map(todoLine), 'TODO見せて'));
+      // 期限の近い順に並んでいる（todo.js の list）。朝に並べるのは、期限切れと1週間先まで
+      const limit = ymd(now + SOON_DAYS * DAY);
+      numbered = todos.filter(t => t.due_date && t.due_date <= limit).slice(0, MAX_LINES);
+      const rest = todos.length - numbered.length;
+      blocks.push([
+        `ToDo（${todos.length}件）`,
+        ...(numbered.length ? numbered.map(todoLine) : ['1週間以内の用事はありません']),
+        ...(rest ? [`${numbered.length ? 'ほか' : 'その先に'}${rest}件（「TODO見せて」と送ると全部見られます）`] : []),
+      ].join('\n'));
+      if (numbered.length) blocks.push('終えたら「1番を完了」と送ってください');
     }
   }
 
   const text = (t, more = {}) => ({ type: 'text', text: t, wrap: true, size: 'md', ...more });
-  return {
+  const message = {
     type: 'flex',
     altText: alt,
     contents: {
@@ -127,6 +136,7 @@ async function build(kind, now, anyway) {
       },
     },
   };
+  return { message, numbered };
 }
 
 // 同じ回なら同じ印になる。ほかの人のボットと重ならないよう、持ち主の番号も混ぜる
@@ -146,13 +156,15 @@ async function push(message, slot) {
   }
 }
 
-async function send(message, slot) {
+async function send(made, slot) {
+  const { message } = made;
   try {
     return await push(message, slot);
   } catch (e) {
     if (!e || e.status !== 400) throw e;
     // 形を断られたときは、件数だけの短い文で送る（予定の名前は出さない）
     logger.warn('notify', '形を断られたので、件数だけの文で送ります');
+    made.numbered = [];                           // 番号は見せていない
     return push({ type: 'text', text: `${message.altText}\n（中身は「今日の予定」「明日の予定」と送ると見られます）` }, `${slot}|text`);
   }
 }
@@ -165,7 +177,7 @@ function within(work, ms) {
 
 // ── 見回り ──────────────────────────────────
 let busy = false;
-let turn = { slot: '', tries: 0, done: false };
+let turn = { slot: '', tries: 0, done: false, at: 0 };
 
 async function tick(now = Date.now()) {
   const d = jst(now);
@@ -174,16 +186,20 @@ async function tick(now = Date.now()) {
   if (!s || busy) return;
 
   const slot = `${ymd(now)}|${s.kind}`;
-  if (turn.slot !== slot) turn = { slot, tries: 0, done: false };
-  if (turn.done || turn.tries >= MAX_TRIES) return;
+  if (turn.slot !== slot) turn = { slot, tries: 0, done: false, at: 0 };
+  if (turn.done || (turn.tries >= MAX_TRIES && now - turn.at < SLOW_MS)) return;
 
   const mine = turn;
   mine.tries++;
+  mine.at = now;
   busy = true;
   try {
     const sent = await within((async () => {
-      const message = await build(s.kind, now, mine.tries >= READ_TRIES);
-      return message ? send(message, slot) : null; // null＝読めなかった。次の見回りで読み直す
+      const made = await build(s.kind, now, mine.tries >= READ_TRIES);
+      if (!made) return null;                      // 読めなかった。次の見回りで読み直す
+      const fresh = await send(made, slot);
+      if (fresh && made.numbered.length) todo.remember(made.numbered); // 届いた一覧の番号だけを覚える（「1番を完了」で使う）
+      return fresh;
     })(), JOB_LIMIT_MS);
     if (sent !== null) {
       mine.done = true;
@@ -200,7 +216,7 @@ async function tick(now = Date.now()) {
 async function check(now = Date.now()) {
   for (const s of SLOTS) {
     try {
-      const message = await within(build(s.kind, now, true), JOB_LIMIT_MS);
+      const { message } = await within(build(s.kind, now, true), JOB_LIMIT_MS);
       await within(new LineClient().client.validatePush({ messages: [message] }), JOB_LIMIT_MS);
       logger.info('notify', `${s.name}のお知らせ：LINE の点検に合格「${message.altText}」`);
     } catch (e) {

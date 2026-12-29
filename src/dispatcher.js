@@ -21,6 +21,12 @@ gmailClient.listUnread = STOPPED; gmailClient.readMessage = STOPPED;
 gmailClient.createDraft = STOPPED; gmailClient.sendDraft = STOPPED; gmailClient.archiveMessage = STOPPED;
 const MAIL_STOPPED = 'メールの機能は止めています。\nメールは Gmail のアプリで見てください。\n\nできること:\n📅 予定の確認・追加・変更・削除\n📋 TODOの管理';
 
+// 失敗の返事に続ける文。理由の英語や番号は出さない（記録には残る）
+function why(e, next = '少し待ってから、もう一度お願いします。') {
+  const expired = e && (e.code === 'INVALID_GRANT' || /invalid_grant/i.test(e.message));
+  return expired ? '。\nGoogle の許可が切れています。\nパソコンの Claude に「LINE秘書の許可が切れた」と言ってください。' : `。\n${next}`;
+}
+
 // Unknown reply variants
 const UNKNOWN_REPLIES = [
   'すみません、もう少し詳しく教えていただけますか？\n\n例:\n・「明日の予定教えて」\n・「明日10時に歯医者を入れて」\n・「TODOに○○を追加して」',
@@ -29,11 +35,25 @@ const UNKNOWN_REPLIES = [
 ];
 
 // 「はい」は、文の最後まで見てはっきり読めたときだけ（「追加で…」「そういえば…」を「はい」と読まないため）
-const YES_WORD = 'はい|はーい|yes|ok|ＯＫ|おけ|おk|オッケー|オーケー|イエス|よい|よし|いい|する|お願い|おねがい|大丈夫|よろしく|確定|登録|追加|合ってる|正しい|それで|問題ない|やって|頼む|了解|どうぞ|ええ|そう|うん|ん|👍|🙆';
-const AFFIRMATIVE = new RegExp(`^(?:${YES_WORD})(?:${YES_WORD}|して|します|です|ます|よ|ね|ください|[!！。、\\s])*$`, 'i');
-const NEGATIVE = /^(いいえ|いや|no|だめ|ダメ|違う|ちがう|キャンセル|やっぱ|やめ|中止|取り消し|取消|いらない|不要|待って|まって)/i;
+const YES_WORD = 'はい|はーい|yes|ok|ＯＫ|おけ|おk|オッケー|オーケー|イエス|よい|よし|いい|する|お願い|おねがい|大丈夫|よろしく|確定|登録|追加|合ってる|正しい|それで|問題ない|やって|頼む|了解|どうぞ|ええ|そう|うん|ん|👍|🙆|👌|🆗';
+const AFFIRMATIVE = new RegExp(`^(?:${YES_WORD})(?:${YES_WORD}|して|します|です|ます|よ|ね|ください|ありがとう(?:ございます)?|[!！。、〜ー\\s])*$`, 'i');
+const NEGATIVE = /^(いいえ|いや|no(?![a-z])|だめ|ダメ|違う|ちがう|キャンセル|やっぱ|やめ|中止|取り消し|取消|いらない|不要|待って|まって|まだ|戻して|もどして|まちがえ|間違え|(?:今の|いまの)?なし)/i;
 const DELETE_WORD = /^(けして|消して|消去|削除)(?!.*(?:ない|なく|だめ|ダメ|駄目|やめ|待って|まって|違|ちが|[?？]))/; // 消す確認なら「はい」、足す確認なら「いいえ」（「削除しないで」は「はい」と読まない）
-const UNSURE = /大丈夫|いいです|登録|追加/; // 消す確認への返事としては、どちらとも取れる言葉
+const UNSURE = /大丈夫|いいです|登録|追加/; // 消す・終わりにする確認への返事としては、どちらとも取れる言葉
+// 聞いたことをそのまま返す「はい」（「入れてください」「変更して」「完了」）
+const REST = '(?:に)?(?:おいて|して|した|しました|します|です|ください|下さい|お願い|ね|よ|[!！。、〜ー\\s])*$';
+const SAME = {
+  add: new RegExp(`^(?:それで|じゃあ|では)?[、\\s]*(?:入れて|いれて|入れといて|いれといて|足して|加えて)${REST}`),
+  update: new RegExp(`^(?:変更|変えて|かえて)${REST}`),
+  todo_done: new RegExp(`^(?:完了|終了|終わり|おわり|終わった|おわった|終わりました|済み|済んだ)${REST}`),
+};
+// 「いいえ」のとき・時間がたったときの返事
+const CANCELLED = {
+  calendar_add: 'やめました。予定は入れていません', calendar_add_force: 'やめました。予定は入れていません',
+  calendar_delete: '消さずに、そのままにしました', todo_delete: '消さずに、そのままにしました', todo_delete_by_title: '消さずに、そのままにしました',
+  calendar_update: 'やめました。予定はそのままです', calendar_when: 'やめました。予定はそのままです', calendar_pick: 'やめました。予定はそのままです',
+  todo_done: 'やめました。TODOはそのままです', todo_pick: 'やめました。TODOはそのままです',
+};
 
 // 不動産物件紹介メール除外フィルター（1箇所で管理）
 const EXCLUDE_REAL_ESTATE =
@@ -152,6 +172,7 @@ function getSession(userId) {
       lastDraftId:           null,
       lastDraftPreview:      '',
       lastDraftInfo:         null,
+      last:                  null,   // 直前に書き込んだこと（「戻して」で使う）
     });
   }
   return sessions.get(userId);
@@ -194,6 +215,21 @@ function cleanEmailBody(text) {
     .trim();
 }
 
+// 確認への返事を読む：'yes' ／ 'no' ／ 'unsure'（どちらとも取れる）／ null（返事ではなさそう）
+function readAnswer(kind, answer) {
+  const isDelete = kind.includes('delete');
+  const picking = kind.endsWith('_pick') || kind === 'calendar_when';       // 番号・日時を聞いているとき（「はい」では何も動かさない）
+  const text = answer.replace(/\p{Extended_Pictographic}|\uFE0F|\u200D|[\u{1F3FB}-\u{1F3FF}]/gu, '').trim() || answer;   // 「お願いします🙏」
+  const bare = text.replace(/^(?:はい|うん|ええ|ok)[、,。\s]*/i, '');
+  if (!picking) {
+    const yes = AFFIRMATIVE.test(text);
+    if (yes && (isDelete || kind === 'todo_done') && UNSURE.test(text)) return 'unsure';
+    const same = isDelete ? DELETE_WORD : SAME[kind] || SAME[kind.split('_')[1]];
+    if (yes || (same && same.test(bare))) return 'yes';
+  }
+  return NEGATIVE.test(text) || (!isDelete && !picking && DELETE_WORD.test(text)) ? 'no' : null;
+}
+
 function clearPending(session) {
   session.pendingAction = null;
   session.pendingData = {};
@@ -209,9 +245,10 @@ function setPending(session, action, data) {
 function dateLabel(dateStr) {
   // 正午JST(03:00 UTC)で曜日計算 → UTC環境でも日付ずれが起きない
   const d = new Date(dateStr + 'T12:00:00+09:00');
-  const [, mm, dd] = dateStr.split('-').map(Number);
+  const [yy, mm, dd] = dateStr.split('-').map(Number);
   const wd = WEEKDAY_JA[d.getUTCDay()];
-  return `${mm}月${dd}日（${wd}）`;
+  const far = Math.abs(d.getTime() - Date.now()) > 183 * 86400000;           // 半年より遠い日は、年も書く
+  return `${far ? `${yy}年` : ''}${mm}月${dd}日（${wd}）`;
 }
 
 // 予定の確認メッセージ用時刻フォーマット（JST固定）
@@ -254,15 +291,6 @@ async function findTargets({ date, days, time, name, full }) {
   if (named.length || (!date && time === null)) return named;
   // 「明日の準備」のように、日にちの言葉まで名前に入っている予定
   return (await calendarClient.findEvents(today, 90)).filter(e => norm(e.title).includes(norm(full)));
-}
-
-// loose＝言葉の一部だけ合う TODO も拾う
-function findTodos(list, phrase, loose) {
-  const key = norm(phrase), parts = phrase.split(/\s+/).filter(w => w.length > 1).map(norm);
-  return list.filter(t => {
-    const n = norm(t.title);
-    return n.includes(key) || (loose && (key.includes(n) || parts.some(p => n.includes(p))));
-  });
 }
 
 // 変えたあとの日時。言われなかったほう（日にち・時刻・長さ）は、いまのまま
@@ -313,7 +341,7 @@ async function askChange(session, replyToken, want, ev) {
   if (next.ask) return reply(next.ask);
   let hit = [];
   try { hit = (await calendarClient.checkConflict(next.start, next.end)).filter(c => c.id !== ev.id); } catch (_) { /* 重なりが見られなくても、確認には進む */ }
-  setPending(session, 'calendar_update', { eventId: ev.id, updates: next });
+  setPending(session, 'calendar_update', { eventId: ev.id, updates: next, before: label });
   return reply(`${hit.length ? `⚠️ 変えたあとの時間に「${hit.map(c => c.title).join('、')}」が入っています。\n\n` : ''}` +
     `この予定を変えてよいですか？\n\n${ev.title}\nいま：${label}\n変更後：${eventLabel(next)}`);
 }
@@ -328,15 +356,16 @@ async function changeEvent(session, replyToken, userMessage) {
   if (want.ask) { await reply(want.ask); return true; }
   try {
     const found = await findTargets(want);
-    // 消すときに「予定」と言われていなければ、TODO も探す（日にち付きで予定が見つかったときは、名前がそっくり入る TODO だけ）
+    // 消すときに「予定」と言われていなければ、TODO も探す（予定が見つかったときは、言葉が全部入っている TODO だけ）
     const seeTodo = want.op === 'delete' && !want.onlyEvent && !!want.full;
-    const dated = want.date !== null || want.time !== null;
-    const todos = seeTodo ? findTodos(await todo.list('pending'), want.full, !(dated && found.length)) : [];
+    const { sure, maybe } = seeTodo ? todo.match(await todo.list('pending'), want.full) : { sure: [], maybe: [] };
+    const todos = sure.length || found.length ? sure : maybe;
     if (found.length && todos.length) {
       await reply(`予定とTODOの両方に見つかりました。どちらを消しますか？\n📅 予定なら：${want.full}の予定を消して\n📋 TODOなら：TODOの${want.full}を消して`);
+    } else if (todos.length === 1) {
+      await actTodo(session, reply, 'delete', todos);
     } else if (todos.length) {
-      setPending(session, 'todo_delete_by_title', { toDelete: todos });
-      await reply(`以下の${todos.length}件のTODOを削除しますか？\n━━━━━━━━━━\n${todos.map(t => `・${t.title}`).join('\n')}`);
+      await pickTodo(session, reply, 'delete', todos, '予定は見つかりませんでした。どのTODOを消しますか？');
     } else if (!found.length) {
       const where = !want.date ? 'これから3か月の間' : want.days > 1 ? `${dateLabel(want.date)}から${want.days}日の間` : dateLabel(want.date);
       await reply(`${where}に、${want.name ? `「${want.name}」の予定` : 'その予定'}は見つかりませんでした。${seeTodo ? '\nTODOにもありませんでした。' : ''}\n\n「明日の予定」「TODO見せて」で、名前を確かめられます。`);
@@ -345,14 +374,117 @@ async function changeEvent(session, replyToken, userMessage) {
     } else {
       const events = [...found.filter(e => !e.fixed), ...found.filter(e => e.fixed)].slice(0, 5);
       setPending(session, 'calendar_pick', { want, events });
+      todo.remember([]);                                                    // ここの番号を、TODO の番号と取りちがえない
       await reply(`予定が${found.length}件あります。どれを${want.op === 'delete' ? '消す' : '変える'}か、番号で返してください。\n\n` +
         events.map((e, i) => `${i + 1}. ${eventLabel(e)} ${e.title}`).join('\n') +
         (found.length > 5 ? '\n\n（5件だけ出しています。ほかの予定は、日にちを付けて送ってください）' : ''));
     }
   } catch (e) {
     logger.error('dispatcher', 'event change error', { error: e.message });
-    await reply('カレンダーを読めませんでした。少し待ってから、もう一度お願いします。');
+    await reply(`カレンダーを読めませんでした${why(e)}`);
   }
+  return true;
+}
+
+// ── TODO を終える・消す・戻す（AI なし版）─────────────────────
+// 言葉は rules.js の readTodoChange が読む。1件に決まれば、すぐ終わりにする（「戻して」で戻せる）。消すのは「はい」をもらってから
+async function actTodo(session, reply, op, items) {
+  if (op === 'delete') {
+    setPending(session, 'todo_delete', items[0]);
+    return reply(`このTODOを消してよいですか？\n\n${todo.line(items[0])}`);
+  }
+  const done = op === 'done', ok = [];
+  let failed = null;
+  for (const t of items) {
+    try {
+      await (done ? todo.complete(t.id) : todo.reopen(t.id));
+      ok.push(t);
+    } catch (e) { failed = failed || e; }
+  }
+  const left = items.filter(t => !ok.includes(t)), names = (list) => list.map(t => t.title).join('\n');
+  if (ok.length) session.last = done ? { kind: 'todo_done', items: ok, at: Date.now() } : null;
+  return reply([
+    ok.length && (done ? `✅ 終わりにしました\n${names(ok)}\n\nまちがいなら「戻して」と送ってください。` : `↩️ まだの用事に戻しました\n${names(ok)}`),
+    left.length && `⚠️ ${done ? '終わりにできませんでした' : '戻せませんでした'}\n${names(left)}${why(failed).slice(1)}`,
+  ].filter(Boolean).join('\n\n'));
+}
+
+// 当たる用事がいくつかあるとき、番号で選んでもらう
+function pickTodo(session, reply, op, items, ask) {
+  const some = items.slice(0, 10);
+  todo.remember(some);                                                       // 選んだあとの「2番も完了」も、この番号で読む
+  setPending(session, 'todo_pick', { op, items: some });
+  return reply(`${ask}\n番号で返してください（どれでもなければ「いいえ」）。\n\n${some.map((t, i) => `${i + 1}. ${todo.line(t)}`).join('\n')}`);
+}
+
+// 「戻して」「まちがえた」「今のなし」：直前に書き込んだことを戻す
+async function undoLast(session, reply) {
+  const { kind, items, at } = session.last || {}, [it] = items || [];
+  if (!kind || Date.now() - at > DAY) return reply('直前にしたことが分かりませんでした。\n「牛乳を戻して」のように、名前を付けて送ってください。');
+  if (kind === 'todo_done') return actTodo(session, reply, 'undo', items);
+  if (kind === 'todo_add') return actTodo(session, reply, 'delete', items);
+  if (kind === 'todo_delete') {
+    const back = await todo.add(it.title, it.due_date);                      // 消した TODO は、同じ名前と日付で足し直す
+    session.last = null;
+    return reply(`↩️ TODOに戻しました\n${todo.line(back)}`);
+  }
+  if (kind === 'calendar_add') {
+    setPending(session, 'calendar_delete', { eventId: it.id, title: it.title, label: it.label });
+    return reply(`さきほど入れた予定を、カレンダーから消してよいですか？\n\n${it.title}\n${it.label}`);
+  }
+  if (kind === 'calendar_update') {
+    const [, m, d, t] = it.before.match(/(\d+)月(\d+)日.*? (\d+:\d+)/) || [];
+    return reply(`前の日時は、こちらでした。\n${it.title}\n${it.before}\n\n戻すときは、こう送ってください。\n「${it.title}を${m}/${d}の${t}に変更して」`);
+  }
+  return reply('消した予定は、30日以内ならパソコンの Google カレンダーの「ゴミ箱」から戻せます。');
+}
+
+// 「牛乳を完了」「1番を完了」「戻して」「TODOの牛乳を消して」。ちがう話なら false を返して、いままでの読み方に進む
+async function changeTodo(session, replyToken, userMessage) {
+  const want = ai.readTodoChange(userMessage);
+  if (!want) return false;
+  const reply = (m) => lineClient.replyMessage(replyToken, m);
+  const { op, name, nums, ask } = want;
+  try {
+    if (ask) await reply(ask);
+    else if (op === 'undo' && !name && !nums) await undoLast(session, reply);
+    else if (op === 'status' && !name) await reply('何も変えていません。\n「TODO見せて」で、残っている用事を見られます。');
+    else {
+      const list = await todo.list(op === 'undo' ? 'completed' : 'pending');
+      if (nums) {
+        const got = nums.map(n => todo.byNumber(n, op === 'undo' ? null : list)), bad = got.find(g => g.ask);
+        await (bad ? reply(bad.ask) : actTodo(session, reply, op, got.map(g => g.todo)));
+      } else {
+        const { sure, maybe } = todo.match(list, name), hits = sure.length ? sure : maybe;
+        const none = `「${name}」という用事は、`;
+        if (op === 'said' || op === 'status') {                              // 話だけ・聞いているだけ：用事に当たらなければ、ちがう話
+          if (!hits.length || hits.length > 10) return false;
+          if (op === 'status') {
+            const short = sure.length === 1 && name.length <= 20 && !/[?]|って|もう/.test(name);   // 聞いた文をそのまま例にしない
+            await reply(`まだ残っています。\n${hits.map(t => `・${todo.line(t)}`).join('\n')}\n\n終えたら${short ? `「${name}を完了」` : '「TODO見せて」のあとに「1番を完了」'}と送ってください。`);
+          } else if (hits.length === 1) {
+            setPending(session, 'todo_done', { items: hits });
+            await reply(`このTODOを終わりにしますか？\n\n${todo.line(hits[0])}\n\n「はい」か「いいえ」で返してください。`);
+          } else await pickTodo(session, reply, 'done', hits, 'どのTODOが終わりましたか？');
+        } else if (!hits.length) {
+          const still = op === 'undo' && todo.match(await todo.list('pending'), name).sure.length;
+          await reply(still ? `「${name}」は、まだ残っています。何も変えていません。`
+            : op === 'undo' ? `${none}この30日に終えたTODOにありませんでした。`
+              : `${none}残っているTODOにありませんでした。\n「TODO見せて」と送ると、番号つきで出ます。「1番を${op === 'done' ? '完了' : '消して'}」と送れます。`);
+        } else if (hits.length > 1) {
+          await pickTodo(session, reply, op, hits, sure.length ? `「${name}」に当たるTODOが${hits.length}件あります。どれですか？` : `${none}ありませんでした。近いのはこの中ですか？`);
+        } else if (op === 'done' && !sure.length) {
+          setPending(session, 'todo_done', { items: hits });
+          await reply(`${none}ありませんでした。これのことですか？\n\n${todo.line(hits[0])}\n\n終わりにしてよければ「はい」、ちがうなら「いいえ」と返してください。`);
+        } else await actTodo(session, reply, op, hits);
+      }
+    }
+  } catch (e) {
+    logger.error('dispatcher', 'todo change error', { error: e.message });
+    await reply(`TODOを読めませんでした${why(e)}`);
+  }
+  session.lastMessages.push({ role: 'user', content: userMessage });
+  if (session.lastMessages.length > 4) session.lastMessages.shift();
   return true;
 }
 
@@ -371,12 +503,13 @@ async function executePending(session, replyToken) {
     case 'calendar_add_force': {
       const { title, start, end, description, location } = pendingData;
       try {
-        await calendarClient.addEventForce(title, start, end, description || '', location || '');
+        const { event } = await calendarClient.addEventForce(title, start, end, description || '', location || '');
         const label = formatEventLabel({ start, end });
         const locLine = location ? `\n📍 ${location}` : '';
+        session.last = { kind: 'calendar_add', items: [{ id: event.id, title, label }], at: Date.now() };
         await lineClient.replyMessage(replyToken, `✅ カレンダーに登録しました\n${title}\n${label}${locLine}`);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `❌ 追加に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `❌ 追加に失敗しました${why(e)}`);
       }
       return;
     }
@@ -387,7 +520,7 @@ async function executePending(session, replyToken) {
         await gmailClient.sendDraft(draftId);
         await lineClient.replyMessage(replyToken, '✅ 送信しました');
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `送信に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `送信に失敗しました${why(e)}`);
       }
       return;
     }
@@ -396,10 +529,11 @@ async function executePending(session, replyToken) {
       const { eventId, title, label } = pendingData;
       try {
         await calendarClient.deleteEvent(eventId);
+        session.last = { kind: 'calendar_delete', items: [], at: Date.now() };
         await lineClient.replyMessage(replyToken, `🗑 カレンダーから消しました\n${title}\n${label}\n\nまちがえたときは、30日以内ならパソコンの Google カレンダーの「ゴミ箱」から戻せます。`);
       } catch (e) {
         logger.error('dispatcher', 'event delete error', { error: e.message });
-        await lineClient.replyMessage(replyToken, `消せませんでした。カレンダーのアプリで確かめてください。\n${title}\n${label}`);
+        await lineClient.replyMessage(replyToken, `消せませんでした${why(e, 'カレンダーのアプリで確かめてください。')}\n\n${title}\n${label}`);
       }
       return;
     }
@@ -408,21 +542,26 @@ async function executePending(session, replyToken) {
       const { id, title } = pendingData;
       try {
         await todo.delete(id);
-        await lineClient.replyMessage(replyToken, `🗑 削除しました${title ? `\n${title}` : ''}`);
+        session.last = { kind: 'todo_delete', items: [pendingData], at: Date.now() };
+        await lineClient.replyMessage(replyToken, `🗑 TODOから消しました${title ? `\n${title}` : ''}\n\nまちがいなら「戻して」と送ってください。`);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました${why(e)}`);
       }
       return;
     }
 
+    case 'todo_done':
+      return actTodo(session, (m) => lineClient.replyMessage(replyToken, m), 'done', pendingData.items);
+
     case 'calendar_update': {
-      const { eventId, updates } = pendingData;
+      const { eventId, updates, before } = pendingData;
       try {
         const result = await calendarClient.updateEvent(eventId, updates);
+        session.last = { kind: 'calendar_update', items: [{ title: result.event.title, before }], at: Date.now() };
         await lineClient.replyMessage(replyToken, `✅ 予定を変えました\n${result.event.title}\n${eventLabel(result.event)}`);
       } catch (e) {
         logger.error('dispatcher', 'event update error', { error: e.message });
-        await lineClient.replyMessage(replyToken, '変えられませんでした。カレンダーのアプリで確かめてください。');
+        await lineClient.replyMessage(replyToken, `変えられませんでした${why(e, 'カレンダーのアプリで確かめてください。')}`);
       }
       return;
     }
@@ -438,7 +577,7 @@ async function executePending(session, replyToken) {
           `🗑 ${toDelete.length}件のTODOを削除しました\n${deletedList}`
         );
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました${why(e)}`);
       }
       return;
     }
@@ -572,7 +711,10 @@ async function resolveActionText(actionItem, session, userMessage) {
 function dispatch(userId, userMessage, replyToken) {
   const before = turns.get(userId) || Promise.resolve();
   const limit = new Promise(r => setTimeout(r, 20 * 1000).unref());
-  const turn = Promise.race([before.catch(() => {}), limit]).then(() => handleMessage(userId, userMessage, replyToken));
+  const turn = Promise.race([before.catch(() => {}), limit]).then(() => handleMessage(userId, userMessage, replyToken)).catch(async (e) => {
+    logger.error('dispatcher', 'unexpected error', { error: e.message });
+    await lineClient.replyMessage(replyToken, 'うまくいきませんでした。少し待ってから、もう一度お願いします。');
+  });
   turns.set(userId, turn);
   return turn;
 }
@@ -580,11 +722,13 @@ function dispatch(userId, userMessage, replyToken) {
 async function handleMessage(userId, userMessage, replyToken) {
   const session = getSession(userId);
 
-  // Check pendingAction expiry (5 minutes)
-  if (session.pendingAction && session.pendingDataTimestamp) {
-    if (Date.now() - session.pendingDataTimestamp > 5 * 60 * 1000) {
-      clearPending(session);
-      await lineClient.replyMessage(replyToken, 'お待たせしました。前の操作がタイムアウトしました。もう一度お願いいたします。');
+  // 5分たった確認は取りやめる。あとから来た「はい」などには、まだ何もしていないことを伝える（新しい頼みは、そのまま読む）
+  if (session.pendingAction && session.pendingDataTimestamp && Date.now() - session.pendingDataTimestamp > 5 * 60 * 1000) {
+    const kind = session.pendingAction;
+    clearPending(session);
+    const nums = ai.noAi && !/完了|終わ|おわ|済/.test(userMessage) && ai.readNums(userMessage);   // 「1と3」（「1番を完了」は新しい頼み）
+    if (readAnswer(kind, userMessage.trim()) || pickNumber(userMessage) || nums) {
+      await lineClient.replyMessage(replyToken, `時間がたったので、${CANCELLED[kind] || 'やめました'}。\nもう一度、はじめから送ってください。`);
       return;
     }
   }
@@ -612,10 +756,9 @@ async function handleMessage(userId, userMessage, replyToken) {
 
   // 確認の返事（「はい」とはっきり読めたときだけ実行する）
   if (session.pendingAction) {
-    const answer = userMessage.trim();
-    const kind = session.pendingAction, isDelete = kind.includes('delete');
-    const picking = kind === 'calendar_pick', timing = kind === 'calendar_when';   // 番号・日時を聞いているとき（「はい」では何も動かさない）
-    if (picking) {
+    const answer = userMessage.trim(), kind = session.pendingAction;
+    const read = readAnswer(kind, answer);
+    if (kind === 'calendar_pick') {
       const { want, events } = session.pendingData, ev = events[pickNumber(answer) - 1];
       if (ev) {
         clearPending(session);
@@ -623,7 +766,18 @@ async function handleMessage(userId, userMessage, replyToken) {
         return;
       }
     }
-    if (timing) {
+    if (kind === 'todo_pick' && !read) {                                     // 「2」「1と3」「牛乳のほう」
+      const { op, items } = session.pendingData, nums = ai.readNums(answer), reply = (m) => lineClient.replyMessage(replyToken, m);
+      const { sure } = nums || answer.length > 20 ? { sure: [] } : todo.match(items, answer);
+      const got = nums ? nums.map(n => items[n - 1]) : sure.length === 1 ? sure : [];
+      if (op === 'delete' && got.length > 1) { await reply('消すのは1件ずつお願いします。番号を1つだけ送ってください。'); return; }
+      if (got.length && got.every(Boolean)) {
+        clearPending(session);
+        await actTodo(session, reply, op, got);
+        return;
+      }
+    }
+    if (kind === 'calendar_when') {
       const to = ai.readWhen(answer), { event } = session.pendingData;
       if (to && to.ask) { await lineClient.replyMessage(replyToken, to.ask); return; }
       if (to) {
@@ -632,27 +786,27 @@ async function handleMessage(userId, userMessage, replyToken) {
         return;
       }
     }
-    const bare = answer.replace(/^(?:はい|うん|ええ|ok)[、,。\s]*/i, '');
-    const yes = AFFIRMATIVE.test(answer), unsure = isDelete && yes && UNSURE.test(answer);
-    const same = (isDelete && DELETE_WORD.test(bare)) || (kind === 'calendar_update' && /^(?:変更|変えて|かえて)(?:して|ください|お願い|します|[!！。、\s])*$/.test(bare));
-    if (!picking && !timing && !unsure && (yes || same)) {
+    if (read === 'yes') {
       await executePending(session, replyToken);
       return;
     }
-    if (NEGATIVE.test(answer) || (!isDelete && !picking && DELETE_WORD.test(answer))) {
+    if (read === 'no') {
       clearPending(session);
-      await lineClient.replyMessage(replyToken, kind === 'calendar_delete' ? '消さずに、そのままにしました'
-        : timing || picking || kind === 'calendar_update' ? 'やめました。予定はそのままです' : 'キャンセルしました');
+      await lineClient.replyMessage(replyToken, CANCELLED[kind] || 'キャンセルしました');
       return;
     }
     // 短い返事で読めないときは聞き直す。長ければ新しい指示とみなし、前の確認は取り消す（あとの「OK」で登録されないように）
-    if (unsure || (answer.length <= 8 && !/予定|スケジュール|カレンダー|TODO|タスク|やること|完了|終わった|[日月週]/i.test(answer))) {
-      await lineClient.replyMessage(replyToken, unsure ? '消してよければ「はい」、やめるなら「いいえ」と送ってください'
-        : picking ? '番号で返してください（やめるときは「いいえ」）'
-        : timing ? '「11時」「1/14の15時」のように送ってください（やめるときは「いいえ」）' : '「はい」か「いいえ」で返してください');
+    if (read === 'unsure' || (answer.length <= 8 && !/予定|スケジュール|カレンダー|TODO|タスク|やること|完了|終わった|[日月週]/i.test(answer))) {
+      await lineClient.replyMessage(replyToken, read === 'unsure' ? `${kind === 'todo_done' ? '終わりにして' : '消して'}よければ「はい」、やめるなら「いいえ」と送ってください`
+        : kind.endsWith('_pick') ? '番号で返してください（やめるときは「いいえ」）'
+          : kind === 'calendar_when' ? '「11時」「1/14の15時」のように送ってください（やめるときは「いいえ」）' : '「はい」か「いいえ」で返してください');
       return;
     }
     clearPending(session);
+  } else if (ai.noAi && /^(?:はい|うん|ええ|ok|オッケー|お願い|いいえ)/i.test(userMessage.trim()) && userMessage.trim().length <= 8 && readAnswer('', userMessage.trim())) {
+    // 確認が残っていないとき（サーバーが入れ替わったあとなど）の「はい」
+    await lineClient.replyMessage(replyToken, 'いま、お返事を待っている確認はありません（何も変えていません）。\nもう一度、はじめから送ってください。');
+    return;
   }
 
   // 「ドラフトに署名/本文を追加」→ 現在の下書きを更新して再プレビュー
@@ -680,7 +834,7 @@ async function handleMessage(userId, userMessage, replyToken) {
       session.lastDraftPreview = draft.preview;
       await lineClient.replyMessage(replyToken, previewMsg);
     } catch (e) {
-      await lineClient.replyMessage(replyToken, `下書き修正に失敗しました: ${e.message}`);
+      await lineClient.replyMessage(replyToken, `下書き修正に失敗しました${why(e)}`);
     }
     return;
   }
@@ -692,16 +846,17 @@ async function handleMessage(userId, userMessage, replyToken) {
       await gmailClient.archiveMessage(archiveRef.id);
       await lineClient.replyMessage(replyToken, `📦 アーカイブしました\n「${archiveRef.subject}」`);
     } catch (e) {
-      await lineClient.replyMessage(replyToken, `アーカイブに失敗しました: ${e.message}`);
+      await lineClient.replyMessage(replyToken, `アーカイブに失敗しました${why(e)}`);
     }
     return;
   }
 
-  // 予定を消す・変える（TODO と書かれていない「牛乳を消して」も、ここで TODO を探す）
-  if (ai.noAi && await changeEvent(session, replyToken, userMessage)) return;
+  // TODO を終える・消す・戻す → 予定を消す・変える（TODO と書かれていない「牛乳を消して」も、ここで TODO を探す）
+  if (ai.noAi && (await changeTodo(session, replyToken, userMessage) || await changeEvent(session, replyToken, userMessage))) return;
 
   // 「タスク名 + 消して/けして/削除して」→ TODOキーワードなしでも削除処理（例：「アパート挨拶けして」）
-  if (/消して|けして|削除/.test(userMessage) && !/メール|カレンダー|予定/.test(userMessage)) {
+  // （ここから下の TODO の道は AI 版だけ。AI なし版は、上の changeTodo と rules.js が読む）
+  if (!ai.noAi && /消して|けして|削除/.test(userMessage) && !/メール|カレンダー|予定/.test(userMessage)) {
     const keyword = userMessage
       .replace(/消して|けして|削除して?|の?(?:TODO|タスク)の?/gi, '')
       .replace(/[をがはもで]/g, '')
@@ -733,21 +888,21 @@ async function handleMessage(userId, userMessage, replyToken) {
         return;
       } catch (e) {
         logger.error('dispatcher', 'todo delete search error', { error: e.message });
-        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました${why(e)}`);
         return;
       }
     }
   }
 
   // 「①のタスクを完了/削除にして」→ 番号でTODO参照
-  const todoRef = resolveTodoRef(userMessage, session.lastTodos || []);
+  const todoRef = ai.noAi ? null : resolveTodoRef(userMessage, session.lastTodos || []);
   if (todoRef) {
     if (/完了|終わった|done|済み/i.test(userMessage)) {
       try {
         await todo.complete(todoRef.todo.id);
         await lineClient.replyMessage(replyToken, `✅ 完了しました\n${todoRef.todo.title}`);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `TODO完了に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO完了に失敗しました${why(e)}`);
       }
       return;
     }
@@ -778,7 +933,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         session.lastDraftInfo = { to: original.from, subject, replyToId: latestEmail.id };
         await lineClient.replyMessage(replyToken, previewMsg);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `返信の作成に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `返信の作成に失敗しました${why(e)}`);
       }
       return;
     }
@@ -787,7 +942,7 @@ async function handleMessage(userId, userMessage, replyToken) {
   // 「①に〇〇と返信して/返事して」→ 番号でメール参照して返信処理
   // lastEmailsが空でも番号+返信パターンがあれば自動取得してから処理
   let refEmail = resolveEmailRef(userMessage, session.lastEmails || []);
-  if (!refEmail && /[①-⑩]/.test(userMessage) && /返信|返事|返答|reply/i.test(userMessage)) {
+  if (!ai.noAi && !refEmail && /[①-⑩]/.test(userMessage) && /返信|返事|返答|reply/i.test(userMessage)) {
     try {
       const fetched = await gmailClient.listUnread(5, `in:inbox is:unread ${EXCLUDE_REAL_ESTATE}`);
       session.lastEmails = fetched;
@@ -812,7 +967,7 @@ async function handleMessage(userId, userMessage, replyToken) {
       session.lastDraftInfo = { to: original.from, subject, replyToId: refEmail.id };
       await lineClient.replyMessage(replyToken, previewMsg);
     } catch (e) {
-      await lineClient.replyMessage(replyToken, `返信の作成に失敗しました: ${e.message}`);
+      await lineClient.replyMessage(replyToken, `返信の作成に失敗しました${why(e)}`);
     }
     return;
   }
@@ -822,7 +977,7 @@ async function handleMessage(userId, userMessage, replyToken) {
   const hasTodoKeyword = /TODO|タスク/i.test(userMessage);
   // ※ emoji を文字クラス [] に入れるとサロゲートペア問題が起きるため交替形式 (A|B|C) を使う
   const hasTodoListFormat = /(🔴|🟡|🟢)\s*\[(?:高|中|低)\]/.test(userMessage);
-  if (hasTodoKeyword || hasTodoListFormat) {
+  if (!ai.noAi && (hasTodoKeyword || hasTodoListFormat)) {
     // ── 削除を最優先でルーティング（「下記のtodo消して」「これ消して＋TODO一覧」バグ対策）──
     if (/消して|削除|消去|delete/i.test(userMessage)) {
       try {
@@ -873,13 +1028,13 @@ async function handleMessage(userId, userMessage, replyToken) {
         }
       } catch (e) {
         logger.error('dispatcher', 'todo_delete keyword error', { error: e.message });
-        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました${why(e)}`);
         return;
       }
       // タイトルが抽出できなかった場合はAIへフォールスルー
     }
 
-    if (!ai.noAi && /追加|ついか|加えて|入れて|add|登録/i.test(userMessage)) { // AI なし版では rules.js が読む
+    if (/追加|ついか|加えて|入れて|add|登録/i.test(userMessage)) {
       // シンプルな1件追加（「TODOに〇〇を追加」形式）のみ直接処理
       // 複数項目・リマインド付きはAIへフォールスルー
       const flat = userMessage.replace(/\n|\r/g, ' ').trim();
@@ -940,7 +1095,7 @@ async function handleMessage(userId, userMessage, replyToken) {
             session.lastMessages = [];
           } catch (e) {
             logger.error('dispatcher', 'todo_add error', { error: e.message });
-            await lineClient.replyMessage(replyToken, `TODO追加に失敗しました: ${e.message}`);
+            await lineClient.replyMessage(replyToken, `TODO追加に失敗しました${why(e)}`);
           }
           return;
         }
@@ -956,7 +1111,7 @@ async function handleMessage(userId, userMessage, replyToken) {
           session.lastTodos = items; // ①番号解決用に保存
           await lineClient.replyMessage(replyToken, await todo.formatList(items));
         } catch (e) {
-          await lineClient.replyMessage(replyToken, `TODO一覧の取得に失敗しました: ${e.message}`);
+          await lineClient.replyMessage(replyToken, `TODO一覧の取得に失敗しました${why(e)}`);
         }
         return;
       }
@@ -987,7 +1142,7 @@ async function handleMessage(userId, userMessage, replyToken) {
       const text = formatCalendarEvents(events, dateLabel(baseDate), days);
       await lineClient.replyMessage(replyToken, text);
     } catch (e) {
-      await lineClient.replyMessage(replyToken, `スケジュールの取得に失敗しました: ${e.message}`);
+      await lineClient.replyMessage(replyToken, `スケジュールの取得に失敗しました${why(e)}`);
     }
     return;
   }
@@ -1091,7 +1246,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         const text = formatCalendarEvents(events, label, rangeDays);
         await lineClient.replyMessage(replyToken, text);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `カレンダーの取得に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `カレンダーの取得に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1110,11 +1265,11 @@ async function handleMessage(userId, userMessage, replyToken) {
         for (const e of events) {
           const s  = e.start ? new Date(e.start).toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
           const en = e.end   ? new Date(e.end).toLocaleTimeString('ja-JP',   { timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
-          lines.push(`🔴 ${s && en ? `${s}〜${en} ` : ''}${e.title}`);
+          lines.push(`🔴 ${isAllDay(e) ? '終日 ' : s && en ? `${s}〜${en} ` : ''}${e.title}`);
         }
         await lineClient.replyMessage(replyToken, lines.join('\n'));
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `カレンダーの取得に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `カレンダーの取得に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1138,7 +1293,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         setPending(session, 'calendar_add', params);
         await lineClient.replyMessage(replyToken, `「${params.title}」を\n${label}に追加してよいですか？${locLine}`);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `カレンダー追加に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `カレンダー追加に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1166,7 +1321,7 @@ async function handleMessage(userId, userMessage, replyToken) {
           await lineClient.replyMessage(replyToken, `複数の予定が見つかりました。どれを削除しますか？\n${list}`);
         }
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `カレンダー検索に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `カレンダー検索に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1202,7 +1357,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         await lineClient.replyMessage(replyToken,
           `「${ev.title}」を以下の内容に変更してよいですか？\n${label}`);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `カレンダー変更に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `カレンダー変更に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1214,7 +1369,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         session.lastEmails = emails;
         await lineClient.replyMessage(replyToken, formatGmailList(emails));
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `メールの取得に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `メールの取得に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1238,7 +1393,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         session.lastDraftInfo = { to: params.to, subject: params.subject, replyToId: params.reply_to_id || null };
         await lineClient.replyMessage(replyToken, previewMsg);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `メール下書き作成に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `メール下書き作成に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1249,7 +1404,7 @@ async function handleMessage(userId, userMessage, replyToken) {
           await gmailClient.sendDraft(params.draft_id);
           await lineClient.replyMessage(replyToken, '✅ 送信しました');
         } catch (e) {
-          await lineClient.replyMessage(replyToken, `送信に失敗しました: ${e.message}`);
+          await lineClient.replyMessage(replyToken, `送信に失敗しました${why(e)}`);
         }
       } else {
         await lineClient.replyMessage(replyToken, 'draft_idが指定されていません');
@@ -1263,7 +1418,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         const text = `📧 ${msg.subject}\nFrom: ${msg.from}\n${msg.date}\n\n${msg.body.slice(0, 500)}`;
         await lineClient.replyMessage(replyToken, text);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `メール読み取りに失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `メール読み取りに失敗しました${why(e)}`);
       }
       break;
     }
@@ -1273,11 +1428,12 @@ async function handleMessage(userId, userMessage, replyToken) {
         const added = await todo.add(params.title, params.due_date || null, params.priority || 'normal');
         const dueStr = added.due_date ? `\n期限: ${added.due_date.slice(5).replace('-', '/')}` : '';
         await lineClient.replyMessage(replyToken, `✅ TODOに追加しました\n${added.title}${dueStr}`);
+        session.last = { kind: 'todo_add', items: [added], at: Date.now() };
         // 追加直後に会話履歴をクリア（タイトルが次の発話に混入するのを防ぐ）
         session.lastMessages = [];
       } catch (e) {
-        console.error('[todo_add] error:', e.message);
-        await lineClient.replyMessage(replyToken, `TODO追加に失敗しました: ${e.message}`);
+        logger.error('dispatcher', 'todo_add error', { error: e.message });
+        await lineClient.replyMessage(replyToken, `TODO追加に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1288,16 +1444,16 @@ async function handleMessage(userId, userMessage, replyToken) {
         const rawFilter = params.filter || 'pending';
         const filter = rawFilter === 'all' ? 'pending' : rawFilter;
         const items = await todo.list(filter);
-        if (filter === 'pending') session.lastTodos = items; // ①番号解決用に保存
+        if (filter === 'pending') { session.lastTodos = items; todo.remember(items); } // 番号で選べるように
         const msg = await todo.formatList(items);
         // 完了済み一覧のヘッダーを変える
         const displayMsg = filter === 'completed'
           ? msg.replace('📋 TODO', '✅ 完了済みTODO')
           : msg;
-        await lineClient.replyMessage(replyToken, displayMsg);
+        await lineClient.replyMessage(replyToken, displayMsg + (ai.noAi && items.length ? '\n\n終えたら「1番を完了」と送ってください。' : ''));
       } catch (e) {
         logger.error('dispatcher', 'todo_list error', { error: e.message });
-        await lineClient.replyMessage(replyToken, `TODO一覧の取得に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO一覧の取得に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1307,7 +1463,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         const result = await todo.complete(params.id);
         await lineClient.replyMessage(replyToken, result.success ? '✅ 完了しました' : '該当するTODOが見つかりません');
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `TODO完了に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO完了に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1328,7 +1484,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         }
         await lineClient.replyMessage(replyToken, `✅ 完了しました\n${completed.title}`);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `TODO完了に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO完了に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1345,7 +1501,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         await todo.complete(targetTodo.id);
         await lineClient.replyMessage(replyToken, `✅ 完了しました\n${targetTodo.title}`);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `TODO完了に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO完了に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1402,7 +1558,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         );
       } catch (e) {
         logger.error('dispatcher', 'todo_delete_by_title error', { error: e.message });
-        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO削除に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1438,7 +1594,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         );
       } catch (e) {
         logger.error('dispatcher', 'todo_setup_recurring error', { error: e.message });
-        await lineClient.replyMessage(replyToken, `TODO登録に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `TODO登録に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1459,7 +1615,7 @@ async function handleMessage(userId, userMessage, replyToken) {
           `✅ 毎月の繰り返しリマインドを登録しました\n📅 ${result.event.title}\n（${formatRrule(params.rrule)}）`
         );
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `カレンダー登録に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `カレンダー登録に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1486,7 +1642,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         if (failed.length) msg += `\n\n⚠️ 失敗した予定:\n${failed.join('\n')}`;
         await lineClient.replyMessage(replyToken, msg);
       } catch (e) {
-        await lineClient.replyMessage(replyToken, `予定の追加に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `予定の追加に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1509,7 +1665,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         await lineClient.replyMessage(replyToken, `📝 メモを追加しました\n${target.title}\n\n「${note}」`);
       } catch (e) {
         logger.error('dispatcher', 'todo_note error', { error: e.message });
-        await lineClient.replyMessage(replyToken, `メモの追加に失敗しました: ${e.message}`);
+        await lineClient.replyMessage(replyToken, `メモの追加に失敗しました${why(e)}`);
       }
       break;
     }
@@ -1521,7 +1677,7 @@ async function handleMessage(userId, userMessage, replyToken) {
         const messages = await briefing.generateMorning();
         await lineClient.pushMessages(messages);
       } catch (e) {
-        await lineClient.pushMessage(`ブリーフィング生成に失敗しました: ${e.message}`);
+        await lineClient.pushMessage(`ブリーフィング生成に失敗しました${why(e)}`);
       }
       break;
     }
