@@ -89,7 +89,8 @@ async function startupCheck() {
     'LINE_USER_ID'
   ];
   const optional = [
-    'RENDER_GOOGLE_TOKEN_JSON' // Google の鍵は、全部この1つにまとまっている（tools/setup.js）
+    'RENDER_GOOGLE_TOKEN_JSON', // Google の鍵は、全部この1つにまとまっている（tools/setup.js）
+    'RENDER_GMAIL_TOKEN_JSON' // 返事のメールの件数だけを数える鍵（tools/setup.js mail）。無ければ、その行が出ないだけ
   ];
 
   for (const key of required) {
@@ -132,7 +133,7 @@ async function startupCheck() {
 app.listen(PORT, async () => {
   await startupCheck();
   logger.info('server', `AI秘書 起動 PORT:${PORT} ENV:${ENV}`);
-  notify.start(); // 朝8時と夜8時のお知らせ
+  notify.start(); // 朝8時・昼12時・夜8時のお知らせ
 });
 
 module.exports = app;

@@ -1,5 +1,5 @@
 /**
- * notify.js — 朝8時と夜8時のお知らせ（日本時間）
+ * notify.js — 朝8時・昼12時・夜8時のお知らせ（日本時間）
  *
  * サーバーの中で時計を見て、LINE へ1通ずつ送る。
  * （GitHub Actions の morning-briefing.yml は使わない。両方動かすと2通届く）
@@ -7,24 +7,29 @@
  * ・スマホの通知とトーク一覧に出るのは件数だけ（altText）。予定の名前は、トークを開いたときだけ見える
  * ・同じ回には同じ印（リトライキー）を付ける。途中でサーバーが入れ替わっても、届くのは1通だけ
  * ・記録には、件数と失敗の理由だけを書く（予定や ToDo の名前は書かない）
+ * ・返事のメールは、未読の件数だけ（mail_count.js）。昼は返事のメールだけで、0件なら送らない
  */
 'use strict';
 const crypto = require('crypto');
 const { GoogleCalendarClient } = require('./calendar');
 const todo = require('./todo');
+const mail = require('./mail_count');
 const { LineClient } = require('./line');
 const logger = require('./lib/logger');
 
 const SLOTS = [
   { kind: 'morning', hour: 8, name: '朝' },
+  { kind: 'noon', hour: 12, name: '昼' }, // 返事のメールだけ
   { kind: 'evening', hour: 20, name: '夜' },
 ];
+const slots = () => SLOTS.filter(s => s.kind !== 'noon' || mail.ready()); // メールの鍵が無ければ、昼は無い
 const LOOK_EVERY_MS = 30 * 1000; // 時計を見る間隔
 const WINDOW_MIN = 30;           // この分数を過ぎたら、その回は送らない
 const MAX_TRIES = 10;            // この回数までは、見回りのたびに試す
 const SLOW_MS = 2 * 60 * 1000;   // そのあとは、枠の終わりまで2分おきに試す（LINE の不調が続くとき）
 const READ_TRIES = 4;            // 予定を読めないとき、この回数までは読み直しを待つ
 const JOB_LIMIT_MS = 60 * 1000;  // 1回の作業がこれより長いときは、いったんあきらめて次の見回りでやり直す
+const MAIL_LIMIT_MS = 15 * 1000; // メールの件数を待つ時間
 const MAX_LINES = 15;            // 1通に並べる数
 const SOON_DAYS = 7;             // 朝に並べる ToDo は、期限切れと、この日数の先まで（残りは件数だけ）
 
@@ -62,14 +67,62 @@ function listText(lines, more) {
   return [...lines.slice(0, MAX_LINES), `ほか${lines.length - MAX_LINES}件（「${more}」と送ると全部見られます）`].join('\n');
 }
 
+// 返事のメールの、未読の件数。鍵が無ければ null（お知らせに何も書かない）
+async function readMail() {
+  if (!mail.ready()) return null;
+  try {
+    return { count: await within(mail.count(), MAIL_LIMIT_MS) };
+  } catch (e) {
+    logger.warn('notify', '返事のメールの件数を読めませんでした', { error: reason(e) });
+    return { failed: true, expired: !!e && e.code === 'INVALID_GRANT' };
+  }
+}
+
+function mailBlock(m) {
+  if (m.expired) return 'メールの許可が切れたため、返事のメールの件数を読めませんでした。\nパソコンの Claude に「LINE秘書のメールの許可が切れた」と言ってください。';
+  if (m.failed) return '返事のメールの件数を読めませんでした。\n（返事が無いという意味ではありません。Gmail で確かめてください）';
+  return m.count ? `返事のメール：未読${m.count}件\n（Gmail の札「${mail.LABEL}」にあります）` : '返事のメール：未読はありません';
+}
+
+// LINE に出す形にする。alt＝通知に出る文（件数だけ）
+function flex(alt, title, blocks) {
+  const text = (t, more = {}) => ({ type: 'text', text: t, wrap: true, size: 'md', ...more });
+  return {
+    type: 'flex',
+    altText: alt,
+    contents: {
+      type: 'bubble',
+      body: {
+        type: 'box', layout: 'vertical', spacing: 'md',
+        contents: [
+          text(title, { weight: 'bold', size: 'lg' }),
+          ...blocks.flatMap(b => [{ type: 'separator' }, text(b)]),
+        ],
+      },
+    },
+  };
+}
+
+// 昼の1通（返事のメールだけ）。0件なら { skip: true }＝送らない
+async function buildNoon(now, anyway, always) {
+  const m = await readMail();
+  if (!m) return { skip: true };
+  if (m.failed && !m.expired && !anyway) return null;
+  if (!m.failed && !m.count && !always) return { skip: true };
+  const alt = m.failed ? '返事のメールの件数を読めませんでした' : `返事のメールは${m.count}件です（未読）`;
+  return { message: flex(alt, `お昼 ${dayLabel(ymd(now))}`, [mailBlock(m)]), numbered: [], more: '' };
+}
+
 /**
  * お知らせを1通作る。
- * @param {'morning'|'evening'} kind 朝＝今日の予定と ToDo／夜＝明日の予定
+ * @param {'morning'|'noon'|'evening'} kind 朝＝今日の予定と ToDo／昼＝返事のメール／夜＝明日の予定
  * @param {number} now 今の時刻（ミリ秒）
  * @param {boolean} anyway true＝読めなくても「読めませんでした」と書いて作る／false＝読めなければ null（あとで読み直す）
- * @returns {{message: object, numbered: object[]}|null} numbered＝番号を付けて並べた ToDo（「1番を完了」で使う）
+ * @param {boolean} always true＝昼に0件でも作る（起動の点検で形を確かめるため）
+ * @returns {{message: object, numbered: object[]}|{skip: true}|null} numbered＝番号を付けて並べた ToDo（「1番を完了」で使う）
  */
-async function build(kind, now, anyway) {
+async function build(kind, now, anyway, always) {
+  if (kind === 'noon') return buildNoon(now, anyway, always);
   const morning = kind === 'morning';
   const date = ymd(morning ? now : now + DAY);
   const day = morning ? '今日' : '明日';
@@ -90,12 +143,16 @@ async function build(kind, now, anyway) {
     }
   }
 
+  const mails = await readMail();
+  if (mails && mails.failed && !mails.expired && !anyway) return null;
+
   // 通知に出る文（件数だけ）
   let alt;
   if (!events) alt = `${day}の予定を読めませんでした`;
   else if (!events.length && todos && !todos.length) alt = `${day}の予定とToDoはありません`;
   else if (!events.length) alt = `${day}の予定はありません${todos ? `。ToDoは${todos.length}件です` : ''}`;
   else alt = `${day}の予定は${events.length}件${todos && todos.length ? `・ToDoは${todos.length}件` : ''}です`;
+  if (mails && mails.count) alt += `。返事のメールは${mails.count}件です`;
 
   // 開いたときに見える中身
   const blocks = [];
@@ -120,23 +177,9 @@ async function build(kind, now, anyway) {
       if (numbered.length) blocks.push('終えたら「1番を完了」と送ってください');
     }
   }
+  if (mails) blocks.push(mailBlock(mails));
 
-  const text = (t, more = {}) => ({ type: 'text', text: t, wrap: true, size: 'md', ...more });
-  const message = {
-    type: 'flex',
-    altText: alt,
-    contents: {
-      type: 'bubble',
-      body: {
-        type: 'box', layout: 'vertical', spacing: 'md',
-        contents: [
-          text(`${day} ${dayLabel(date)}`, { weight: 'bold', size: 'lg' }),
-          ...blocks.flatMap(b => [{ type: 'separator' }, text(b)]),
-        ],
-      },
-    },
-  };
-  return { message, numbered };
+  return { message: flex(alt, `${day} ${dayLabel(date)}`, blocks), numbered };
 }
 
 // 同じ回なら同じ印になる。ほかの人のボットと重ならないよう、持ち主の番号も混ぜる
@@ -165,7 +208,8 @@ async function send(made, slot) {
     // 形を断られたときは、件数だけの短い文で送る（予定の名前は出さない）
     logger.warn('notify', '形を断られたので、件数だけの文で送ります');
     made.numbered = [];                           // 番号は見せていない
-    return push({ type: 'text', text: `${message.altText}\n（中身は「今日の予定」「明日の予定」と送ると見られます）` }, `${slot}|text`);
+    const more = made.more === undefined ? '\n（中身は「今日の予定」「明日の予定」と送ると見られます）' : made.more;
+    return push({ type: 'text', text: message.altText + more }, `${slot}|text`);
   }
 }
 
@@ -182,7 +226,7 @@ let turn = { slot: '', tries: 0, done: false, at: 0 };
 async function tick(now = Date.now()) {
   const d = jst(now);
   const min = d.getUTCHours() * 60 + d.getUTCMinutes();
-  const s = SLOTS.find(x => min >= x.hour * 60 && min < x.hour * 60 + WINDOW_MIN);
+  const s = slots().find(x => min >= x.hour * 60 && min < x.hour * 60 + WINDOW_MIN);
   if (!s || busy) return;
 
   const slot = `${ymd(now)}|${s.kind}`;
@@ -197,13 +241,15 @@ async function tick(now = Date.now()) {
     const sent = await within((async () => {
       const made = await build(s.kind, now, mine.tries >= READ_TRIES);
       if (!made) return null;                      // 読めなかった。次の見回りで読み直す
+      if (made.skip) return 'none';                // 昼に、返事のメールが無かった
       const fresh = await send(made, slot);
       if (fresh && made.numbered.length) todo.remember(made.numbered); // 届いた一覧の番号だけを覚える（「1番を完了」で使う）
       return fresh;
     })(), JOB_LIMIT_MS);
     if (sent !== null) {
       mine.done = true;
-      logger.info('notify', `${s.name}のお知らせ${sent ? 'を送りました' : 'は、もう届いていました'}（${mine.tries}回目）`);
+      const how = sent === 'none' ? 'は、0件なので送りません' : sent ? 'を送りました' : 'は、もう届いていました';
+      logger.info('notify', `${s.name}のお知らせ${how}（${mine.tries}回目）`);
     }
   } catch (e) {
     logger.error('notify', `${s.name}のお知らせを送れませんでした（${mine.tries}回目）`, { error: reason(e) });
@@ -212,11 +258,11 @@ async function tick(now = Date.now()) {
   }
 }
 
-// 起動したとき、朝と夜の分を作って、LINE の点検だけに通す（送らない）。形・鍵・Google がそろっているかが記録で分かる
+// 起動したとき、朝・昼・夜の分を作って、LINE の点検だけに通す（送らない）。形・鍵・Google がそろっているかが記録で分かる
 async function check(now = Date.now()) {
-  for (const s of SLOTS) {
+  for (const s of slots()) {
     try {
-      const { message } = await within(build(s.kind, now, true), JOB_LIMIT_MS);
+      const { message } = await within(build(s.kind, now, true, true), JOB_LIMIT_MS);
       await within(new LineClient().client.validatePush({ messages: [message] }), JOB_LIMIT_MS);
       logger.info('notify', `${s.name}のお知らせ：LINE の点検に合格「${message.altText}」`);
     } catch (e) {
@@ -231,7 +277,7 @@ function start() {
     return;
   }
   setInterval(() => { tick().catch(() => {}); }, LOOK_EVERY_MS);
-  logger.info('notify', `お知らせの時刻：${SLOTS.map(s => `${s.name}${s.hour}時`).join('・')}（日本時間）`);
+  logger.info('notify', `お知らせの時刻：${slots().map(s => `${s.name}${s.hour}時`).join('・')}（日本時間）`);
   check().catch(() => {});
 }
 
