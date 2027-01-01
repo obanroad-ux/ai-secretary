@@ -7,7 +7,7 @@
  * ・スマホの通知とトーク一覧に出るのは件数だけ（altText）。予定の名前は、トークを開いたときだけ見える
  * ・同じ回には同じ印（リトライキー）を付ける。途中でサーバーが入れ替わっても、届くのは1通だけ
  * ・記録には、件数と失敗の理由だけを書く（予定や ToDo の名前は書かない）
- * ・返事のメールは、未読の件数だけ（mail_count.js）。昼は返事のメールだけで、0件なら送らない
+ * ・メールは、札が付いた未読の件数だけ（mail_count.js）。昼はメールだけで、0件なら送らない
  */
 'use strict';
 const crypto = require('crypto');
@@ -19,7 +19,7 @@ const logger = require('./lib/logger');
 
 const SLOTS = [
   { kind: 'morning', hour: 8, name: '朝' },
-  { kind: 'noon', hour: 12, name: '昼' }, // 返事のメールだけ
+  { kind: 'noon', hour: 12, name: '昼' }, // メールだけ
   { kind: 'evening', hour: 20, name: '夜' },
 ];
 const slots = () => SLOTS.filter(s => s.kind !== 'noon' || mail.ready()); // メールの鍵が無ければ、昼は無い
@@ -29,7 +29,7 @@ const MAX_TRIES = 10;            // この回数までは、見回りのたび�
 const SLOW_MS = 2 * 60 * 1000;   // そのあとは、枠の終わりまで2分おきに試す（LINE の不調が続くとき）
 const READ_TRIES = 4;            // 予定を読めないとき、この回数までは読み直しを待つ
 const JOB_LIMIT_MS = 60 * 1000;  // 1回の作業がこれより長いときは、いったんあきらめて次の見回りでやり直す
-const MAIL_LIMIT_MS = 15 * 1000; // メールの件数を待つ時間
+const MAIL_LIMIT_MS = 15 * 1000; // メールの件数を待つ時間（アカウントごと。全部を同時に数える）
 const MAX_LINES = 15;            // 1通に並べる数
 const SOON_DAYS = 7;             // 朝に並べる ToDo は、期限切れと、この日数の先まで（残りは件数だけ）
 
@@ -67,21 +67,49 @@ function listText(lines, more) {
   return [...lines.slice(0, MAX_LINES), `ほか${lines.length - MAX_LINES}件（「${more}」と送ると全部見られます）`].join('\n');
 }
 
-// 返事のメールの、未読の件数。鍵が無ければ null（お知らせに何も書かない）
+// メールの未読の件数を、アカウントごとに数える。1つが読めなくても、ほかは数える。鍵が無ければ null（お知らせに何も書かない）
 async function readMail() {
   if (!mail.ready()) return null;
-  try {
-    return { count: await within(mail.count(), MAIL_LIMIT_MS) };
-  } catch (e) {
-    logger.warn('notify', '返事のメールの件数を読めませんでした', { error: reason(e) });
-    return { failed: true, expired: !!e && e.code === 'INVALID_GRANT' };
-  }
+  const all = await Promise.all(mail.accounts().map(async ({ name, label, count }) => {
+    try {
+      return { name, label, count: await within(count(), MAIL_LIMIT_MS) };
+    } catch (e) {
+      logger.warn('notify', `メール「${name}」の件数を読めませんでした`, { error: reason(e) });
+      return { name, label, count: 0, failed: true, expired: !!e && e.code === 'INVALID_GRANT' };
+    }
+  }));
+  return {
+    all,
+    what: all.length === 1 && all[0].label === mail.LABEL ? '返事のメール' : '大事なメール',
+    count: all.reduce((n, a) => n + a.count, 0),
+    failed: all.some(a => a.failed),
+    again: all.some(a => a.failed && !a.expired), // 読み直せば、読めるかもしれない
+  };
 }
 
-function mailBlock(m) {
-  if (m.expired) return 'メールの許可が切れたため、返事のメールの件数を読めませんでした。\nパソコンの Claude に「LINE秘書のメールの許可が切れた」と言ってください。';
-  if (m.failed) return '返事のメールの件数を読めませんでした。\n（返事が無いという意味ではありません。Gmail で確かめてください）';
-  return m.count ? `返事のメール：未読${m.count}件\n（Gmail の札「${mail.LABEL}」にあります）` : '返事のメール：未読はありません';
+function mailBlock({ all, what, count }) {
+  const TELL = 'パソコンの Claude に「LINE秘書のメールの許可が切れた」と言ってください。';
+  if (all.length === 1) {
+    const [one] = all;
+    if (one.expired) return `メールの許可が切れたため、${what}の件数を読めませんでした。\n${TELL}`;
+    if (one.failed) return `${what}の件数を読めませんでした。\n（返事が無いという意味ではありません。Gmail で確かめてください）`;
+    return count ? `${what}：未読${count}件\n（Gmail の札「${one.label}」にあります）` : `${what}：未読はありません`;
+  }
+
+  const names = (rows) => rows.map(a => `「${a.name}」`).join('');
+  const some = all.filter(a => a.count);
+  const cut = all.filter(a => a.expired);
+  const lost = all.filter(a => a.failed && !a.expired);
+  const lines = [];
+  if (some.length) {
+    lines.push(`${what}：未読${count}件`, ...some.map(a => `・${a.name} ${a.count}件`));
+    lines.push(`（Gmail の札${[...new Set(some.map(a => `「${a.label}」`))].join('')}にあります）`);
+  } else if (all.some(a => !a.failed)) {
+    lines.push(`${what}：${cut.length || lost.length ? '読めた分に、' : ''}未読はありません`);
+  }
+  if (lost.length) lines.push(`${names(lost)}は、件数を読めませんでした。`, '（メールが無いという意味ではありません。Gmail で確かめてください）');
+  if (cut.length) lines.push(`${names(cut)}は、許可が切れたため件数を読めませんでした。`, TELL);
+  return lines.join('\n');
 }
 
 // LINE に出す形にする。alt＝通知に出る文（件数だけ）
@@ -103,19 +131,19 @@ function flex(alt, title, blocks) {
   };
 }
 
-// 昼の1通（返事のメールだけ）。0件なら { skip: true }＝送らない
+// 昼の1通（メールだけ）。0件なら { skip: true }＝送らない
 async function buildNoon(now, anyway, always) {
   const m = await readMail();
   if (!m) return { skip: true };
-  if (m.failed && !m.expired && !anyway) return null;
+  if (m.again && !anyway) return null;
   if (!m.failed && !m.count && !always) return { skip: true };
-  const alt = m.failed ? '返事のメールの件数を読めませんでした' : `返事のメールは${m.count}件です（未読）`;
+  const alt = m.failed && !m.count ? `${m.what}の件数を読めませんでした` : `${m.what}は${m.count}件です（未読）`;
   return { message: flex(alt, `お昼 ${dayLabel(ymd(now))}`, [mailBlock(m)]), numbered: [], more: '' };
 }
 
 /**
  * お知らせを1通作る。
- * @param {'morning'|'noon'|'evening'} kind 朝＝今日の予定と ToDo／昼＝返事のメール／夜＝明日の予定
+ * @param {'morning'|'noon'|'evening'} kind 朝＝今日の予定と ToDo／昼＝メール／夜＝明日の予定
  * @param {number} now 今の時刻（ミリ秒）
  * @param {boolean} anyway true＝読めなくても「読めませんでした」と書いて作る／false＝読めなければ null（あとで読み直す）
  * @param {boolean} always true＝昼に0件でも作る（起動の点検で形を確かめるため）
@@ -144,7 +172,7 @@ async function build(kind, now, anyway, always) {
   }
 
   const mails = await readMail();
-  if (mails && mails.failed && !mails.expired && !anyway) return null;
+  if (mails && mails.again && !anyway) return null;
 
   // 通知に出る文（件数だけ）
   let alt;
@@ -152,7 +180,7 @@ async function build(kind, now, anyway, always) {
   else if (!events.length && todos && !todos.length) alt = `${day}の予定とToDoはありません`;
   else if (!events.length) alt = `${day}の予定はありません${todos ? `。ToDoは${todos.length}件です` : ''}`;
   else alt = `${day}の予定は${events.length}件${todos && todos.length ? `・ToDoは${todos.length}件` : ''}です`;
-  if (mails && mails.count) alt += `。返事のメールは${mails.count}件です`;
+  if (mails && mails.count) alt += `。${mails.what}は${mails.count}件です`;
 
   // 開いたときに見える中身
   const blocks = [];
@@ -241,7 +269,7 @@ async function tick(now = Date.now()) {
     const sent = await within((async () => {
       const made = await build(s.kind, now, mine.tries >= READ_TRIES);
       if (!made) return null;                      // 読めなかった。次の見回りで読み直す
-      if (made.skip) return 'none';                // 昼に、返事のメールが無かった
+      if (made.skip) return 'none';                // 昼に、未読のメールが無かった
       const fresh = await send(made, slot);
       if (fresh && made.numbered.length) todo.remember(made.numbered); // 届いた一覧の番号だけを覚える（「1番を完了」で使う）
       return fresh;
@@ -269,6 +297,8 @@ async function check(now = Date.now()) {
       logger.warn('notify', `${s.name}のお知らせ：点検で止まりました`, { error: reason(e) });
     }
   }
+  const mails = await readMail();
+  if (mails) logger.info('notify', `メールの件数：${mails.all.length}つのうち${mails.all.filter(a => !a.failed).length}つを読めました`);
 }
 
 function start() {

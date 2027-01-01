@@ -90,7 +90,8 @@ async function startupCheck() {
   ];
   const optional = [
     'RENDER_GOOGLE_TOKEN_JSON', // Google の鍵は、全部この1つにまとまっている（tools/setup.js）
-    'RENDER_GMAIL_TOKEN_JSON' // 返事のメールの件数だけを数える鍵（tools/setup.js mail）。無ければ、その行が出ないだけ
+    'RENDER_GMAIL_TOKEN_JSON', // 返事のメールの件数だけを数える鍵（tools/setup.js mail）。無ければ、その行が出ないだけ
+    'RENDER_GMAIL_LIST_JSON' // ほかのアカウントの、大事なメールの件数だけを数える鍵（tools/setup_mails.js）。無ければ、上の1つだけを数える
   ];
 
   for (const key of required) {
